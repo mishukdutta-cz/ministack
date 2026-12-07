@@ -27,13 +27,18 @@ from decimal import Decimal
 from xml.sax.saxutils import escape
 
 from ministack.core.responses import (
+    DECIMAL,
+    INTEGER,
     AccountRegionScopedDict,
     AccountScopedDict,
     get_account_id,
     get_region,
+    member_index,
+    member_numbering_error,
     new_uuid,
     now_iso,
 )
+from ministack.core.responses import query_value as _query_value
 
 logger = logging.getLogger("autoscaling")
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
@@ -208,8 +213,10 @@ def _xml(status, root_tag, inner):
 def _error(code, message, status=400):
     # Query error envelope: <Type> in <Error>, no <?xml?> (AWS captures).
     fault_type = "Sender" if status < 500 else "Receiver"
+    # An empty message has no <Message> element (AWS MalformedInput for a non-numeric value).
+    message_xml = f"<Message>{escape(message)}</Message>" if message else ""
     body = (f'<ErrorResponse xmlns="http://autoscaling.amazonaws.com/doc/2011-01-01/">'
-            f'<Error><Type>{fault_type}</Type><Code>{code}</Code><Message>{escape(message)}</Message></Error>'
+            f'<Error><Type>{fault_type}</Type><Code>{code}</Code>{message_xml}</Error>'
             f'<RequestId>{new_uuid()}</RequestId>'
             f'</ErrorResponse>').encode("utf-8")
     return status, {"Content-Type": "application/xml"}, body
@@ -328,36 +335,6 @@ def _model_shape(name):
     if "_MODEL" not in globals():
         _MODEL = botocore.session.get_session().get_service_model("autoscaling")
     return _MODEL.shape_for(name)
-
-
-def _query_value(params, prefix, shape):
-    """A Query-protocol member under *prefix*, typed by its botocore shape, or None when absent."""
-    if shape.type_name == "structure":
-        out = {}
-        for member, member_shape in shape.members.items():
-            value = _query_value(params, f"{prefix}.{member}", member_shape)
-            if value is not None:
-                out[member] = value
-        return out or None
-    if shape.type_name == "list":
-        items, i = [], 1
-        while True:
-            value = _query_value(params, f"{prefix}.member.{i}", shape.member)
-            if value is None:
-                break
-            items.append(value)
-            i += 1
-        return items or None
-    if prefix not in params:
-        return None
-    raw = _p(params, prefix)
-    if shape.type_name == "integer":
-        return int(raw)
-    if shape.type_name in ("double", "float"):
-        return float(raw)
-    if shape.type_name == "boolean":
-        return raw.lower() == "true"
-    return raw
 
 
 def _shape_xml(value, shape):
@@ -576,22 +553,170 @@ def _instances_xml(asg):
     return "<Instances>" + "".join(_instance_member_xml(i) for i in asg["Instances"]) + "</Instances>"
 
 
+_OVERRIDES_PREFIX = "MixedInstancesPolicy.LaunchTemplate.Overrides.member."
+_OVERRIDE_SHAPE_ERROR = "A launch template override must contain one of InstanceType or InstanceRequirements"
+_OVERRIDE_MIX_ERROR = ("You cannot mix single instance and instance requirements launch template override in the "
+                       "same mixed instance policy. Remove the launch template overrides that use single instance "
+                       "types, or the ones using instance requirements.")
+_OVERRIDE_BOTH_ERROR = ("The parameter InstanceType cannot be used in a launch template override using instance "
+                        "requirements.")
+_OVERRIDE_WEIGHT_ERROR = ("Not all instance types have a defined WeightedCapacity. Specify missing weights, or "
+                          "remove all weights, and try again.")
+_LTNC_ERROR = ("The launch template is not compatible with the configuration of the Auto Scaling group. This launch "
+               "template can only be used if MixedInstancesPolicy is set on the Auto Scaling group. Specify the "
+               "MixedInstancesPolicy parameter or use a launch template that contains the InstanceType parameter "
+               "instead of the InstanceRequirements parameter, and try again.")
+
+
+def _duplicate_type_error(types):
+    """AWS names every InstanceType sent more than once, in the order each is first detected as a repeat, that is
+    at its second occurrence (captured, us-east-2, 2026-11-06: edges3 d-c-abba, d-c-baab, d-c-abccb)."""
+    seen, duplicated = set(), []
+    for t in types:
+        if t in seen and t not in duplicated:
+            duplicated.append(t)
+        seen.add(t)
+    if not duplicated:
+        return None
+    return ("Cannot add same instance type override more than once. Remove these duplicates from the request "
+            f"and try again: [{', '.join(duplicated)}]")
+
+
+_REQUIREMENT_NUMBERS = ("VCpuCount.Min", "VCpuCount.Max", "MemoryMiB.Min", "MemoryMiB.Max")
+
+
+def _scan_overrides(p):
+    """The override entries sent, from the numbering alone: ({index: {member names}}, {index: InstanceType},
+    modelled). Nothing proportional to the highest index is allocated. *modelled* is False for input whose
+    AWS answer is a field-level or wire-format error that is not reproduced (a scalar where a structure belongs,
+    an empty InstanceType, InstanceRequirements without MemoryMiB or VCpuCount, non-numeric requirement values);
+    those requests get no override checks, as before the checks existed."""
+    members, types, requirement_parts, modelled, illegal = {}, {}, {}, True, None
+    for key, value in p.items():
+        if not key.startswith(_OVERRIDES_PREFIX):
+            continue
+        index, _, rest = key[len(_OVERRIDES_PREFIX):].partition(".")
+        if not index.isdigit():
+            continue
+        value = _p(p, key)      # a repeated key counts once, as _query_value reads it
+        number = member_index(index)
+        if number is None:
+            illegal = illegal or index
+            continue
+        parts = rest.split(".")
+        name = parts[0]
+        members.setdefault(number, set()).add(name)
+        if (not rest and value) or (name in ("InstanceRequirements", "LaunchTemplateSpecification") and len(parts) == 1):
+            modelled = False
+        elif name == "" and not value:      # a blank member.N= is an entry with no member (edges3 e-u-wire-member1-blank)
+            pass
+        elif name == "WeightedCapacity" and not value:     # blank: a field-length error first (edges3 b-c-blank-wc-*)
+            modelled = False
+        elif name == "InstanceType":
+            types[number] = value
+            modelled = modelled and bool(value)
+        elif name == "InstanceRequirements":
+            requirement_parts.setdefault(number, set()).add(parts[1])
+            if ".".join(parts[1:]) in _REQUIREMENT_NUMBERS and not str(value).isdigit():
+                modelled = False
+    for number, present in requirement_parts.items():
+        if not {"VCpuCount", "MemoryMiB"} <= present:
+            modelled = False
+    return members, types, modelled, illegal
+
+
+_INTEGER_REQUIREMENTS = ("VCpuCount", "MemoryMiB", "NetworkInterfaceCount", "BaselineEbsBandwidthMbps",
+                         "AcceleratorCount", "AcceleratorTotalMemoryMiB")
+_DECIMAL_REQUIREMENTS = ("MemoryGiBPerVCpu", "TotalLocalStorageGB", "NetworkBandwidthGbps")
+_REQUIREMENT_KEY = re.compile(r"\.InstanceRequirements\.(\w+)\.(Min|Max)$")
+
+
+def _malformed_number_error(p):
+    """The message of the MalformedInput AWS answers for a non-numeric wire value, or None. It covers the group size
+    parameters and every numeric InstanceRequirements field, and comes right after the index errors, before every
+    other check (captured, us-east-2, 2026-11-06: edges7 b7-*, g7-*; the order against the index errors is not
+    captured). The message is empty, except for a blank VCpuCount.Min (b7-create-vcpumin-blank)."""
+    for key, value in p.items():
+        value = _p(p, key)
+        if key in ("MinSize", "MaxSize", "DesiredCapacity"):
+            if value != "" and not INTEGER.fullmatch(value):
+                return ""
+        elif match := _REQUIREMENT_KEY.search(key):
+            if value == "" and key.endswith(".VCpuCount.Min"):
+                return "missing value for decimal type"
+            if match[1] in _INTEGER_REQUIREMENTS and value != "" and not INTEGER.fullmatch(value):
+                return ""
+            if match[1] in _DECIMAL_REQUIREMENTS and value != "" and not DECIMAL.fullmatch(value):
+                return ""
+    return None
+
+
+_OVERRIDE_COUNT_ERROR = "The number of LaunchTemplateOverrides must be fewer than 40."
+_UPDATE_OVERRIDE_COUNT_ERROR = "The number of LaunchTemplateOverrides must be between 1 and 40."
+
+
+def _override_shape_error(p, scan, count_error=None):
+    """(code, message) for a bad override list (captured, us-east-2, 2026-11-05/06). Order: a duplicated InstanceType; partial WeightedCapacity; then the entries in index
+    order, the first wrong one decides (neither InstanceType nor InstanceRequirements, or both); then InstanceType
+    entries mixed with InstanceRequirements ones. A gap in the numbering is an empty override; the shared
+    _query_value parser is left alone."""
+    members, types, modelled = scan[:3]
+    if not members or not modelled:
+        return None
+    # More than 40 overrides: AWS counts the list size, the highest index, not the entries present (edges7 a7-*:
+    # {1,11,21,31,41} and 1..40 plus 50 are refused; 40 are accepted). On create (edges5 i-c-41-*, edges4 p-c-dense-41, edges6 c6-41-*) it
+    # comes after the source and DesiredCapacityType errors; on update (edges6 u6-41-*) after the index, name
+    # constraint and source errors and before the DesiredCapacityType enum. Either way before the duplicate,
+    # neither, mix and weight errors and before every lookup.
+    if count_error and max(members) > 40:
+        return "ValidationError", count_error
+    if duplicate_error := _duplicate_type_error([types[i] for i in sorted(types)]):
+        return "ValidationError", duplicate_error
+    entries = [members.get(index, set()) for index in range(1, max(members) + 1)]
+    weighted = sum("WeightedCapacity" in present for present in entries)
+    if 0 < weighted < len(entries):
+        return "ValidationError", _OVERRIDE_WEIGHT_ERROR
+    for present in entries:
+        has_type, has_requirements = "InstanceType" in present, "InstanceRequirements" in present
+        if not (has_type or has_requirements):
+            return "ValidationError", _OVERRIDE_SHAPE_ERROR
+        if has_type and has_requirements:
+            return "ValidationError", _OVERRIDE_BOTH_ERROR
+    if any("InstanceType" in present for present in entries) and any(
+            "InstanceRequirements" in present for present in entries):
+        return "ValidationError", _OVERRIDE_MIX_ERROR
+    return None
+
+
 def _create_asg(p):
     name = _p(p, "AutoScalingGroupName")
+    scan = _scan_overrides(p)
+    if numbering_error := member_numbering_error(scan[0], scan[3]):
+        return _error(*numbering_error)
+    if (malformed := _malformed_number_error(p)) is not None:
+        return _error("MalformedInput", malformed)
     if constraint_error := _constraint_error(p):
         return _error("ValidationError", constraint_error)
-    sources = [_has_member(p, m) for m in ("LaunchTemplate", "MixedInstancesPolicy")]
-    if all(sources) or not (any(sources) or _p(p, "LaunchConfigurationName") or _p(p, "InstanceId")):
+    sources = [_has_member(p, m) for m in ("LaunchTemplate", "MixedInstancesPolicy")] + [
+        bool(_p(p, "LaunchConfigurationName"))]
+    if sum(sources) > 1 or not (any(sources) or _p(p, "InstanceId")):
         return _error("ValidationError", _SOURCE_ERROR)
     if value_error := _capacity_type_value_error(p):
         return _error("ValidationError", value_error)
+    if shape_error := _override_shape_error(p, scan, _OVERRIDE_COUNT_ERROR):
+        return _error(*shape_error)
     launch_template, lt_error = _launch_template_spec(p)
     if lt_error:
         return _error("ValidationError", lt_error)
-    mixed, mixed_error = _mixed_instances_policy(p)
+    try:
+        mixed, mixed_error = _mixed_instances_policy(p)
+    except ValueError:      # a non-numeric requirement value (edges4 v-c-memory-max-abc)
+        return _error("MalformedInput", "")
     if mixed_error:
         return _error("ValidationError", mixed_error)
     capacity_type = _p(p, "DesiredCapacityType") or None
+    if launch_template and not _p(p, "InstanceId") and _template_has_requirements(launch_template):
+        return _error("InvalidQueryParameter", _LTNC_ERROR)
     if requirements_error := _capacity_type_requirements_error(capacity_type, mixed, "create"):
         return _error("ValidationError", requirements_error)
     if name in _asgs:
@@ -700,10 +825,22 @@ def _describe_asgs(p):
 
 def _update_asg(p):
     name = _p(p, "AutoScalingGroupName")
+    scan = _scan_overrides(p)
+    if numbering_error := member_numbering_error(scan[0], scan[3]):
+        return _error(*numbering_error)
+    if (malformed := _malformed_number_error(p)) is not None:
+        return _error("MalformedInput", malformed)
     if constraint_error := _constraint_error(p):
         return _error("ValidationError", constraint_error)
-    if _has_member(p, "LaunchTemplate") and _has_member(p, "MixedInstancesPolicy"):
+    # Any two of LaunchTemplate, MixedInstancesPolicy and LaunchConfigurationName (captured, us-east-2, 2026-11-06:
+    # edges3 u-mip-and-lc, u-lt-it-and-lc, u-all-three, u-lt-ir-and-lc-vcpu).
+    if sum([_has_member(p, "LaunchTemplate"), _has_member(p, "MixedInstancesPolicy"),
+            bool(_p(p, "LaunchConfigurationName"))]) > 1:
         return _error("ValidationError", _UPDATE_SOURCE_ERROR)
+    # On update every override error, duplicate InstanceTypes included, comes before the DesiredCapacityType
+    # enum check (a-* captures; d-u-aa-* carry no enum value).
+    if shape_error := _override_shape_error(p, scan, _UPDATE_OVERRIDE_COUNT_ERROR):
+        return _error(*shape_error)
     if value_error := _capacity_type_value_error(p):
         return _error("ValidationError", value_error)
     asg = _asgs.get(name)
@@ -713,7 +850,10 @@ def _update_asg(p):
     launch_template, lt_error = _launch_template_spec(p)
     if lt_error:
         return _error("ValidationError", lt_error)
-    mixed, mixed_error = _mixed_instances_policy(p, asg.get("MixedInstancesPolicy"))
+    try:
+        mixed, mixed_error = _mixed_instances_policy(p, asg.get("MixedInstancesPolicy"))
+    except ValueError:      # a non-numeric requirement value (edges4 v-u-vcpu-min-abc)
+        return _error("MalformedInput", "")
     if mixed_error:
         return _error("ValidationError", mixed_error)
     sent_type = _p(p, "DesiredCapacityType") or None
@@ -724,6 +864,8 @@ def _update_asg(p):
     checked_type = sent_type or (asg.get("DesiredCapacityType") if source_changed else None)
     if requirements_error := _capacity_type_requirements_error(checked_type, final_mixed, "update"):
         return _error("ValidationError", requirements_error)
+    if launch_template and _template_has_requirements(launch_template):
+        return _error("InvalidQueryParameter", _LTNC_ERROR)
     if not final_mixed:
         capacity_type = None
     elif sent_type and (sent_type != "units" or mixed):

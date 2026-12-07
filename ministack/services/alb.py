@@ -33,7 +33,7 @@ import string
 import time
 import warnings
 from email.utils import formatdate
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, unquote, urlencode
 from xml.sax.saxutils import escape as _esc
 
 from ministack.core.arn import ArnParseError, parse_arn
@@ -47,6 +47,7 @@ from ministack.core.responses import (
     new_uuid,
     request_scope,
 )
+from ministack.core.responses import query_value as _query_value
 
 logger = logging.getLogger("alb")
 
@@ -57,6 +58,36 @@ TARGET_CONNECT_TIMEOUT = float(os.environ.get("ALB_TARGET_CONNECT_TIMEOUT_SECOND
 TARGET_IDLE_TIMEOUT = float(os.environ.get("ALB_TARGET_IDLE_TIMEOUT_SECONDS", "60"))
 
 REGION = os.environ.get("MINISTACK_REGION", "us-east-1")
+
+# ALB rejects a request to a Lambda target whose raw body exceeds 1 MiB with 413
+# and does not invoke the function; instance/ip targets have no such limit.
+LAMBDA_TARGET_MAX_BODY_BYTES = 1_048_576
+_ENTITY_TOO_LARGE_BODY = (
+    b"<html>\r\n"
+    b"<head><title>413 Request Entity Too Large</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>413 Request Entity Too Large</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
+_INTERNAL_ERROR_BODY = (
+    b"<html>\r\n"
+    b"<head><title>500 Internal Server Error</title></head>\r\n"
+    b"<body>\r\n"
+    b"<center><h1>500 Internal Server Error</h1></center>\r\n"
+    b"</body>\r\n"
+    b"</html>\r\n"
+)
+_FRIENDLY_PAGE_PADDING = b"<!-- a padding to disable MSIE and Chrome friendly error page -->\r\n" * 6
+
+
+def _entity_too_large(headers):
+    ua = headers.get("user-agent", "")
+    at = ua.find("MSIE ")
+    msie = at != -1 and at + 7 < len(ua) and "Opera" not in ua
+    padded = msie or ("Opera" not in ua and "Gecko/" not in ua and "Chrome/" in ua)
+    return (413, {"Content-Type": "text/html", "Connection": "close"},
+            _ENTITY_TOO_LARGE_BODY + (_FRIENDLY_PAGE_PADDING if padded else b""))
 
 # authenticate-oidc defaults, matching the AWS API.
 OIDC_DEFAULT_COOKIE_NAME = "AWSELBAuthSessionCookie"
@@ -278,37 +309,6 @@ def _shape(name):
     if "_MODEL" not in globals():
         _MODEL = botocore.session.get_session().get_service_model("elbv2")
     return _MODEL.shape_for(name)
-
-
-def _query_value(params, prefix, shape):
-    """A Query-protocol member under *prefix*, typed by its botocore shape, or None when absent."""
-    if shape.type_name == "structure":
-        out = {}
-        for member, member_shape in shape.members.items():
-            value = _query_value(params, f"{prefix}.{member}", member_shape)
-            if value is not None:
-                out[member] = value
-        return out or None
-    if shape.type_name == "list":
-        items, i = [], 1
-        while (value := _query_value(params, f"{prefix}.member.{i}", shape.member)) is not None:
-            items.append(value)
-            i += 1
-        return items or None
-    if shape.type_name == "map":
-        out, i = {}, 1
-        while f"{prefix}.entry.{i}.key" in params:
-            out[_p(params, f"{prefix}.entry.{i}.key")] = _query_value(params, f"{prefix}.entry.{i}.value", shape.value)
-            i += 1
-        return out or None
-    if prefix not in params:
-        return None
-    raw = _p(params, prefix)
-    if shape.type_name in ("integer", "long"):
-        return int(raw)
-    if shape.type_name == "boolean":
-        return raw.lower() == "true"
-    return raw
 
 
 def _shape_xml(value, shape):
@@ -726,8 +726,9 @@ def _condition_xml(c):
 
 
 # Rule transforms, stored and returned in the RuleTransform shape. The data
-# plane does not apply them: requests reach targets unrewritten. Codes,
-# messages and check order are as captured against AWS in us-east-1.
+# plane applies url-rewrite to the URL a forward action sends, and does not
+# apply host-header-rewrite. Codes, messages and check order are as captured
+# against AWS in us-east-1.
 _TRANSFORM_CONFIG_KEYS = {
     "url-rewrite": "UrlRewriteConfig",
     "host-header-rewrite": "HostHeaderRewriteConfig",
@@ -879,6 +880,153 @@ def _regex_invalid(regex):
                 pattern = pattern[:exc.pos] + pattern[exc.pos + len(stacked.group(0)):]
 
 
+_FLAGS_PY = set("imsx")
+_POSIX_CLASSES = {
+    "alpha": "a-zA-Z", "digit": "0-9", "alnum": "a-zA-Z0-9", "upper": "A-Z", "lower": "a-z",
+    "space": " \\t\\n\\r\\f\\v", "blank": " \\t", "xdigit": "0-9A-Fa-f", "word": "\\w",
+    "punct": "!-/:-@\\[-`{-~", "cntrl": "\\x00-\\x1f\\x7f", "print": " -~", "graph": "!-~",
+}
+
+
+def _ungreedy_after(flags, ungreedy):
+    """Whether quantifiers are lazy by default once the inline flags are applied."""
+    on, _, off = flags.partition("-")
+    return False if "U" in off else True if "U" in on else ungreedy
+
+
+def _python_class(body, negated, outer_negated):
+    """A bracket expression whose POSIX classes may be negated, as Python's re can write it."""
+    if not negated:
+        return f"[{'^' if outer_negated else ''}{body}]"
+    if not outer_negated:
+        return "(?:" + "|".join(([f"[{body}]"] if body else []) + [f"[^{cls}]" for cls in negated]) + ")"
+    # Outside every member: outside the listed characters and inside each negated class.
+    return ("(?:" + (f"(?![{body}])" if body else "") + "".join(f"(?=[{cls}])" for cls in negated[:-1])
+            + f"[{negated[-1]}])")
+
+
+def _python_regex(regex):
+    """The rewrite Regex in Python's re syntax, keeping its meaning, or None if re has no equivalent."""
+    out, i, n = [], 0, len(regex)
+    groups = []
+    # Inline flags open a scoped group that closes at the end of their group and around each "|".
+    scopes = [[]]
+    atom = None
+    quantified = False
+    ungreedy, ungreedy_stack = False, []
+    while i < n:
+        c = regex[i]
+        start = len(out)
+        if c == "\\":
+            e = regex[i + 1:i + 2]
+            m = re.match(r"\{([0-9A-Fa-f]{1,8})\}", regex[i + 2:]) if e == "x" else None
+            if m:
+                out.append(f"\\U{int(m.group(1), 16):08x}")
+                i += 2 + len(m.group(0))
+            else:
+                out.append("\\Z" if e == "z" else regex[i:i + 2])
+                i += 2
+            atom, quantified = start, False
+            continue
+        if c == "[":
+            j, body, negated = i + 1, [], []
+            outer_negated = regex[j:j + 1] == "^"
+            j += outer_negated
+            if regex[j:j + 1] == "]":
+                body.append("\\]")
+                j += 1
+            while j < n and regex[j] != "]":
+                posix = re.match(r"\[:(\^?)([A-Za-z]*):\]", regex[j:])
+                if posix:
+                    if posix.group(2) not in _POSIX_CLASSES:
+                        return None
+                    (negated if posix.group(1) else body).append(_POSIX_CLASSES[posix.group(2)])
+                    j += len(posix.group(0))
+                elif regex[j] == "\\":
+                    body.append(regex[j:j + 2])
+                    j += 2
+                else:
+                    body.append("\\[" if regex[j] == "[" else regex[j])
+                    j += 1
+            out.append(_python_class("".join(body), negated, outer_negated))
+            i = j + 1
+            atom, quantified = start, False
+            continue
+        if regex.startswith("(?R)", i):
+            return None
+        m = re.match(r"\(\?([a-zA-Z-]*)\)", regex[i:])
+        if m:
+            flags = m.group(1)
+            ungreedy = _ungreedy_after(flags, ungreedy)
+            on, _, off = flags.partition("-")
+            on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+            scope = f"(?{on}{'-' + off if off else ''}:" if on or off else "(?:"
+            out.append(scope)
+            scopes[-1].append(scope)
+            i += len(m.group(0))
+            atom, quantified = None, False
+            continue
+        m = re.match(r"\(\?([a-zA-Z-]*):", regex[i:])
+        if c == "(":
+            ungreedy_stack.append(ungreedy)
+            if m:
+                ungreedy = _ungreedy_after(m.group(1), ungreedy)
+                on, _, off = m.group(1).partition("-")
+                on, off = "".join(f for f in on if f in _FLAGS_PY), "".join(f for f in off if f in _FLAGS_PY)
+                out.append(f"(?{on}{'-' + off if off else ''}:")
+                i += len(m.group(0))
+            elif regex.startswith("(?<", i) and not regex.startswith(("(?<=", "(?<!"), i):
+                out.append("(?P<")
+                i += 3
+            else:
+                out.append("(")
+                i += 1
+            groups.append(start)
+            scopes.append([])
+            atom, quantified = None, False
+            continue
+        if c == ")":
+            ungreedy = ungreedy_stack.pop() if ungreedy_stack else ungreedy
+            out.append(")" * len(scopes.pop()))
+            out.append(")")
+            i += 1
+            atom, quantified = (groups.pop() if groups else None), False
+            continue
+        if c == "|":
+            open_scopes = scopes[-1]
+            out.append(")" * len(open_scopes) + "|" + "".join(open_scopes))
+            i += 1
+            atom, quantified = None, False
+            continue
+        q = re.match(r"\{\d+(?:,\d*)?\}|[*+?]", regex[i:])
+        if q and quantified in ("bare", "inverted") and c in "?+":
+            # A ? or + right after a quantifier makes it lazy or possessive; under (?U) a ? makes it greedy.
+            if quantified == "inverted":
+                out.pop()
+            if not (quantified == "inverted" and c == "?"):
+                out.append(c)
+            i += 1
+            quantified = "modified"
+            continue
+        if q:
+            if quantified and atom is not None:
+                # A quantifier on a quantified atom repeats the whole of it: a** is (?:a*)*.
+                out.insert(atom, "(?:")
+                out.append(")")
+            out.append(q.group(0))
+            i += len(q.group(0))
+            quantified = "bare"
+            if ungreedy:
+                out.append("?")
+                quantified = "inverted"
+            continue
+        out.append(c)
+        i += 1
+        atom, quantified = start, False
+    out.append(")" * len(scopes[0]))
+    return "".join(out)
+
+
 def _transforms_problem(transforms):
     """Why AWS refuses a list of transforms that passed the model check, or None."""
     types = [t["Type"] for t in transforms]
@@ -978,6 +1126,9 @@ def _create_lb(params):
         lb["IpamPools"] = ipam_pools
     _lbs[arn] = lb
     _tags[arn] = _parse_tags(params)
+    if lb_type == "network":
+        from ministack.services import ec2
+        ec2.create_load_balancer_interfaces(f"ELB {prefix}/{name}/{lid}", lb["Subnets"], lb["SecurityGroups"])
     _lb_attrs[arn] = [
         {"Key": "access_logs.s3.enabled", "Value": "false"},
         {"Key": "deletion_protection.enabled", "Value": "false"},
@@ -1015,7 +1166,9 @@ def _describe_lbs(params):
 
 def _delete_lb(params):
     arn = _p(params, "LoadBalancerArn")
-    _lbs.pop(arn, None)
+    if _lbs.pop(arn, None):
+        from ministack.services import ec2
+        ec2.delete_load_balancer_interfaces("ELB " + arn.split(":loadbalancer/", 1)[1])
     _lb_attrs.pop(arn, None)
     _tags.pop(arn, None)
     return _empty("DeleteLoadBalancer")
@@ -1220,6 +1373,9 @@ def _create_listener(params):
     l_arn = (f"arn:aws:elasticloadbalancing:{get_region()}:{get_account_id()}"
              f":listener/{_lb_type_segment(lb_arn)}/{lb_name}/{lb_id}/{lid}")
     actions = _parse_actions(params, "DefaultActions")
+    err = _cognito_action_error(actions, _p(params, "Protocol", "HTTP"))
+    if err:
+        return err
     for action in actions:
         for tg_arn in _action_target_groups(action):
             if tg_arn in _tgs and lb_arn not in _tgs[tg_arn]["LoadBalancerArns"]:
@@ -1283,15 +1439,21 @@ def _modify_listener(params):
     certs, err = _default_certificate(params)
     if err:
         return err
+    actions = _parse_actions(params, "DefaultActions")
+    protocol = _p(params, "Protocol")
+    err = _cognito_action_error(actions, protocol or listener.get("Protocol"))
+    if (err is None and protocol and not actions and protocol.upper() != "HTTPS"
+            and any((a.get("Type") or "").lower() == "authenticate-cognito" for a in listener.get("DefaultActions", []))):
+        err = _cognito_action_error([{"Type": "authenticate-cognito"}], protocol)
+    if err:
+        return err
     port = _p(params, "Port")
     if port:
         listener["Port"] = int(port)
-    protocol = _p(params, "Protocol")
     if protocol:
         listener["Protocol"] = protocol
     _apply_tls_settings(listener, certs, _p(params, "SslPolicy"))
     listener.update(_listener_members(params))
-    actions = _parse_actions(params, "DefaultActions")
     if actions:
         listener["DefaultActions"] = actions
         for action in actions:
@@ -1432,6 +1594,10 @@ def _create_rule(params):
     if l_arn not in _listeners:
         return _error("ListenerNotFound", f"Listener '{l_arn}' not found.")
     listener = _listeners[l_arn]
+    actions = _parse_actions(params, "Actions")
+    err = _cognito_action_error(actions, listener.get("Protocol"))
+    if err:
+        return err
     lb_arn = listener["LoadBalancerArn"]
     lb_name = _lbs[lb_arn]["LoadBalancerName"]
     lb_id = _load_balancer_id_from_arn(lb_arn)
@@ -1443,7 +1609,7 @@ def _create_rule(params):
         "RuleArn": rule_arn, "ListenerArn": l_arn,
         "Priority": _p(params, "Priority", "1"),
         "Conditions": _parse_conditions(params),
-        "Actions": _parse_actions(params, "Actions"),
+        "Actions": actions,
         "IsDefault": False,
         "Transforms": transforms,
     }
@@ -1488,6 +1654,9 @@ def _modify_rule(params):
         return _error("RuleNotFound", f"Rule '{arn}' not found.")
     if rule.get("IsDefault"):
         return _error("OperationNotPermitted", f"Default rule '{arn}' cannot be modified")
+    err = _cognito_action_error(acts, _listeners.get(rule.get("ListenerArn"), {}).get("Protocol"))
+    if err:
+        return err
     if conds:
         rule["Conditions"] = conds
     if acts:
@@ -1770,6 +1939,14 @@ def find_lb_for_host(host):
             return lb
         if hostname == f"{lb['LoadBalancerName'].lower()}.alb.localhost":
             return lb
+    if hostname.endswith(".on.aws"):
+        # An ECS gateway serviceUrl or Express endpoint: the load balancer holding its host-header rule.
+        for rule in _rules.values():
+            if any(c.get("Field") == "host-header" and hostname in [v.lower() for v in c.get("Values", [])]
+                   for c in rule.get("Conditions", [])):
+                listener = _listeners.get(rule.get("ListenerArn"))
+                if listener and listener["LoadBalancerArn"] in _lbs:
+                    return _lbs[listener["LoadBalancerArn"]]
     return _find_lb_for_alias_record(hostname)
 
 
@@ -2066,22 +2243,100 @@ def _oidc_b64url(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode()
 
 
+def _cognito_pool(cfg):
+    """(pool, client) an authenticate-cognito config names, looked up in the pool ARN's own scope."""
+    from ministack.services import cognito
+    try:
+        owner = parse_arn(cfg.get("UserPoolArn") or "")
+    except ArnParseError:
+        return None, None
+    with request_scope(owner.account_id, owner.region):
+        pool = cognito._user_pools.get(owner.resource.split("/", 1)[-1])
+    client = (pool or {}).get("_clients", {}).get(cfg.get("UserPoolClientId") or "")
+    return (pool, client) if client is not None else (None, None)
+
+
+def _cognito_action_error(actions, protocol):
+    """The InvalidLoadBalancerAction AWS answers for an authenticate-cognito action (captured), or None."""
+    for action in actions:
+        if (action.get("Type") or "").lower() != "authenticate-cognito":
+            continue
+        if (protocol or "HTTP").upper() != "HTTPS":
+            return _error("InvalidLoadBalancerAction",
+                          "Actions of type 'authenticate-cognito' are supported only on HTTPS listeners")
+        cfg = action.get("AuthenticateCognitoConfig") or {}
+        pool, _ = _cognito_pool(cfg)
+        if pool is None:
+            return _error("InvalidLoadBalancerAction",
+                          f"The user pool client '{cfg.get('UserPoolClientId', '')}' does not exist in the provided user pool")
+        domain = cfg.get("UserPoolDomain") or ""
+        prefix = pool.get("Domain")
+        region = parse_arn(cfg["UserPoolArn"]).region
+        if not domain or domain not in {prefix, f"{prefix}.auth.{region}.amazoncognito.com" if prefix else None,
+                                        pool.get("CustomDomain")}:
+            return _error("InvalidLoadBalancerAction",
+                          f"The user pool domain '{domain}' is not associated with the provided user pool")
+    return None
+
+
+def _cognito_as_oidc(action):
+    """An authenticate-cognito action as the OIDC config its user pool implies, or None if the pool is gone.
+
+    The browser goes to the pool's domain, as on AWS; the token and user info calls go to the local gateway.
+    """
+    from ministack.services import cognito
+    cfg = action.get("AuthenticateCognitoConfig") or {}
+    pool, client = _cognito_pool(cfg)
+    if pool is None:
+        return None
+    region = parse_arn(cfg["UserPoolArn"]).region
+    gateway = f"http://127.0.0.1:{cognito._MINISTACK_PORT}"
+    return {**action, "AuthenticateOidcConfig": {
+        **{k: v for k, v in cfg.items() if k not in ("UserPoolArn", "UserPoolClientId", "UserPoolDomain")},
+        "Issuer": f"https://cognito-idp.{region}.amazonaws.com/{pool['Id']}",
+        "AuthorizationEndpoint": cognito._pool_domain_base_url(pool) + "/oauth2/authorize",
+        "TokenEndpoint": f"{gateway}/oauth2/token",
+        "UserInfoEndpoint": f"{gateway}/oauth2/userInfo",
+        "ClientId": client["ClientId"],
+        "ClientSecret": client.get("ClientSecret") or "",
+    }}
+
+
+# Captured from authenticate-cognito: x-amzn-oidc-data expires two minutes after it is issued.
+_COGNITO_DATA_TTL = 120
+# Captured from authenticate-cognito with OnUnauthenticatedRequest=deny.
+_ALB_401_BODY = (b"<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n"
+                 b"<center><h1>401 Authorization Required</h1></center>\r\n</body>\r\n</html>\r\n")
+
+
+def _cognito_data_jwt(claims, cfg, lb_arn):
+    """x-amzn-oidc-data as authenticate-cognito sends it (captured): the user info claims plus exp and iss."""
+    exp = int(time.time()) + _COGNITO_DATA_TTL
+    header = {"typ": "JWT", "kid": _oidc_signing_material()[1], "alg": "ES256", "iss": cfg.get("Issuer", ""),
+              "client": cfg.get("ClientId", ""), "signer": lb_arn, "exp": exp}
+    return _signed_data_jwt(header, {**claims, "exp": exp, "iss": cfg.get("Issuer", "")})
+
+
 def _oidc_data_jwt(claims, cfg, lb_arn, exp):
     """Build x-amzn-oidc-data the way AWS documents it: the user claims as an
     ES256 JWT whose header carries ``kid``, ``signer`` (the load balancer ARN),
     ``iss``, ``client`` and ``exp``. The payload is the claims from the user
     info endpoint — never the provider's ID token, which AWS does not pass to
     the backend."""
-    key, kid = _oidc_signing_material()
     header = {
         "typ": "JWT",
         "alg": "ES256",
-        "kid": kid,
+        "kid": _oidc_signing_material()[1],
         "signer": lb_arn,
         "iss": cfg.get("Issuer", ""),
         "client": cfg.get("ClientId", ""),
         "exp": exp,
     }
+    return _signed_data_jwt(header, claims)
+
+
+def _signed_data_jwt(header, claims):
+    key, _ = _oidc_signing_material()
     signing_input = (
         _oidc_b64url(json.dumps(header, separators=(",", ":")).encode())
         + "."
@@ -2154,7 +2409,7 @@ async def _oidc_session_from_tokens(cfg, tokens, session_exp, refresh_token=""):
 
 
 async def _authenticate_oidc(action, method, path, headers, body, query_params, listener_port,
-                             lb_arn=""):
+                             lb_arn="", cognito=False):
     """Run one authenticate-oidc action.
 
     Returns None when the caller is authenticated and the request should carry
@@ -2241,8 +2496,8 @@ async def _authenticate_oidc(action, method, path, headers, body, query_params, 
         claims = session.get("claims") or {}
         headers["x-amzn-oidc-identity"] = str(claims.get("sub", ""))
         headers["x-amzn-oidc-accesstoken"] = session.get("access_token", "")
-        headers["x-amzn-oidc-data"] = _oidc_data_jwt(
-            claims, cfg, lb_arn, int(session.get("exp", 0)))
+        headers["x-amzn-oidc-data"] = (_cognito_data_jwt(claims, cfg, lb_arn) if cognito else
+                                       _oidc_data_jwt(claims, cfg, lb_arn, int(session.get("exp", 0))))
         return None
 
     # --- no usable session -------------------------------------------------
@@ -2251,6 +2506,8 @@ async def _authenticate_oidc(action, method, path, headers, body, query_params, 
         return None
     if on_unauth == "deny" and not session:
         # deny answers 401 to a request with no authentication information; expired information is sent to the IdP.
+        if cognito:
+            return (401, {"Content-Type": "text/html"}, _ALB_401_BODY)
         return (401, {"Content-Type": "text/plain"}, b"Unauthorized")
 
     host = headers.get("host") or f"localhost:{listener_port}"
@@ -2270,14 +2527,20 @@ async def _authenticate_oidc(action, method, path, headers, body, query_params, 
         "redirect_uri": redirect_uri,
         "created": time.time(),
     }
-    location = cfg.get("AuthorizationEndpoint", "") + "?" + urlencode({
-        **(cfg.get("AuthenticationRequestExtraParams") or {}),
+    params = {
         "client_id": cfg.get("ClientId", ""),
         "response_type": "code",
         "scope": cfg.get("Scope") or "openid",
         "redirect_uri": redirect_uri,
         "state": state,
-    })
+    }
+    if cognito:
+        # Captured order: client_id, redirect_uri, response_type, scope, state, then the extra params.
+        params = {k: params[k] for k in ("client_id", "redirect_uri", "response_type", "scope", "state")}
+        params.update({k: v for k, v in (cfg.get("AuthenticationRequestExtraParams") or {}).items() if k not in params})
+    else:
+        params = {**(cfg.get("AuthenticationRequestExtraParams") or {}), **params}
+    location = cfg.get("AuthorizationEndpoint", "") + "?" + urlencode(params)
     expired = _oidc_expiry_cookies(cookie_name, len(jar)) if session else []
     out_headers = {"Location": location, "Content-Type": "text/plain"}
     if expired:
@@ -2296,8 +2559,27 @@ def _oidc_first(value):
 # Data-plane: action execution
 # ---------------------------------------------------------------------------
 
+def _url_rewritten(transforms, path, raw_path, query_params, raw_query_string):
+    """The path and query string a forward action sends after the rule's url-rewrite transform,
+    or None when the transform fails. The regex runs on the path and query string together."""
+    for transform in transforms or []:
+        if transform["Type"] == "url-rewrite":
+            rewrite = transform["UrlRewriteConfig"]["Rewrites"][0]
+            replace = re.sub(r"\$(\d+)", r"\\g<\1>", rewrite["Replace"].replace("\\", "\\\\"))
+            url = (raw_path or path) + (f"?{raw_query_string}" if raw_query_string else "")
+            pattern = _python_regex(rewrite["Regex"])
+            try:
+                if pattern is None:
+                    return None
+                raw_path, _, raw_query_string = re.sub(pattern, replace, url, count=1).partition("?")
+            except re.error:
+                return None
+            return unquote(raw_path), raw_path, parse_qs(raw_query_string, keep_blank_values=True), raw_query_string
+    return path, raw_path, query_params, raw_query_string
+
+
 async def _execute_actions(actions, method, path, headers, body, query_params, listener_port=80,
-                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None):
+                           lb_arn="", target_host=None, raw_query_string=None, raw_path=None, transforms=None):
     """Run a rule's actions in Order until one produces a response.
 
     Authentication actions are gates: they either short-circuit with a redirect
@@ -2310,10 +2592,15 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
 
     for action in ordered:
         atype = (action.get("Type") or "").lower()
-        if atype == "authenticate-oidc":
-            response = await _authenticate_oidc(action, method, path, forwarded,
+        if atype in ("authenticate-oidc", "authenticate-cognito"):
+            cognito = atype == "authenticate-cognito"
+            oidc_action = _cognito_as_oidc(action) if cognito else action
+            if oidc_action is None:
+                return (561, {"Content-Type": "text/plain"},
+                        b"Authentication failed: the user pool or app client no longer exists")
+            response = await _authenticate_oidc(oidc_action, method, path, forwarded,
                                                 body, query_params, listener_port,
-                                                lb_arn=lb_arn)
+                                                lb_arn=lb_arn, cognito=cognito)
             if response is not None:
                 return response
             refreshed = forwarded.pop(_OIDC_REFRESHED_COOKIES, None)
@@ -2321,21 +2608,20 @@ async def _execute_actions(actions, method, path, headers, body, query_params, l
                 status, out_headers, out_body = await _execute_actions(
                     [a for a in ordered if int(a.get("Order", 1) or 1) > int(action.get("Order", 1) or 1)],
                     method, path, forwarded, body, query_params, listener_port, lb_arn=lb_arn,
-                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path)
+                    target_host=target_host, raw_query_string=raw_query_string, raw_path=raw_path,
+                    transforms=transforms)
                 out_headers = dict(out_headers or {})
                 existing = out_headers.get("Set-Cookie")
                 out_headers["Set-Cookie"] = ([existing] if isinstance(existing, str) else list(existing or [])) + refreshed
                 return status, out_headers, out_body
             continue
-        if atype == "authenticate-cognito":
-            # Cognito authentication is the same protocol with the endpoints
-            # derived from a user pool rather than given explicitly. Not
-            # implemented; failing loudly beats forwarding an unauthenticated
-            # request to a target that assumes the load balancer checked.
-            return (501, {"Content-Type": "application/json"},
-                    json.dumps({"message": "authenticate-cognito is not implemented"}).encode())
         if atype == "forward":
             action = {**action, "TargetGroupArn": _forward_target_group(action)}
+            rewritten = _url_rewritten(transforms, path, raw_path, query_params, raw_query_string)
+            if rewritten is None:
+                # AWS: "If there is a pattern match but the transform fails, we return an HTTP 500 error."
+                return 500, {"Content-Type": "text/html"}, _INTERNAL_ERROR_BODY
+            path, raw_path, query_params, raw_query_string = rewritten
         tg = _tgs.get(action.get("TargetGroupArn", "")) if atype == "forward" else None
         if target_host and tg and tg.get("TargetType", "instance") in ("instance", "ip"):
             # Authentication used the client's Host; an instance or IP target gets the load balancer's.
@@ -2396,6 +2682,9 @@ async def _forward_to_tg(tg_arn, method, path, headers, body, query_params, raw_
     target_type = tg.get("TargetType", "instance")
 
     if target_type == "lambda":
+        chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        if body and (len(body) >= LAMBDA_TARGET_MAX_BODY_BYTES if chunked else len(body) > LAMBDA_TARGET_MAX_BODY_BYTES):
+            return _entity_too_large(headers)
         func_id = registered[0]["Id"]
         return await _invoke_lambda_target(func_id, tg_arn, method, path,
                                            headers, body, query_params, raw_query_string)
@@ -2521,7 +2810,7 @@ async def _await_http_disconnect(receive) -> None:
 
 
 async def _proxy_http_target(target, tg, method, path, headers, body, query_params, raw_query_string=None):
-    """Forward a data-plane request to an instance/ip target over HTTP.
+    """Forward a data-plane request to an instance/ip target over HTTP, or TLS for an HTTPS target group.
 
     The target Id is used as the host to connect to — an IP address for
     ip target groups, or any resolvable hostname for instance target
@@ -2551,7 +2840,16 @@ async def _proxy_http_target(target, tg, method, path, headers, body, query_para
     # https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html#http-504-issues
     from ministack.core.responses import StreamingResponse
 
-    conn = http.client.HTTPConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT)
+    if str(tg.get("Protocol") or "").upper() == "HTTPS":
+        # "The load balancer does not validate these certificates": self-signed or expired ones serve.
+        import ssl
+
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        conn = http.client.HTTPSConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT, context=context)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=TARGET_CONNECT_TIMEOUT)
 
     def _open():
         try:
@@ -2782,7 +3080,8 @@ async def _dispatch_request(lb, method, path, headers, body, query_params, port,
                 response = await _execute_actions(actions, method, path,
                                                   target_headers, body, query_params, port,
                                                   lb_arn=lb.get("LoadBalancerArn", ""), target_host=target_host,
-                                                  raw_query_string=raw_query_string, raw_path=raw_path)
+                                                  raw_query_string=raw_query_string, raw_path=raw_path,
+                                                  transforms=rule.get("Transforms"))
                 return _with_listener_response_headers(l_arn, _with_alb_server(response, l_arn))
 
     return _with_alb_server((502, {"Content-Type": "application/json"},

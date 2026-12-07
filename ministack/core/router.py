@@ -132,6 +132,8 @@ SERVICE_PATTERNS = {
         "path_patterns": [
             r"^/2015-03-31/",
             r"^/2018-10-31/layers",
+            r"^/2026-07-09/resource-policy/",
+            r"^/2025-03-07/(web-functions|web-account-settings|tags/|resource-policy/)",
             # Durable Functions (preview, Dec 2025) — surface lives on the
             # Lambda endpoint under a fresh API-version prefix.
             r"^/2025-12-01/(durable-executions|durable-execution-callbacks|functions)",
@@ -535,6 +537,24 @@ SERVICE_PATTERNS = {
     # Managed Service for Apache Flink. The v1 API (KinesisAnalytics_20150814)
     # shares the `kinesisanalytics` signing name and is not implemented, so
     # requests route on the v2 target prefix.
+    "vpc-lattice": {
+        "host_patterns": [r"vpc-lattice\."],
+        "path_prefixes": ["/servicenetworks", "/servicenetworkvpcassociations", "/authpolicy",
+                          "/accesslogsubscriptions", "/servicenetworkserviceassociations"],
+        "credential_scope": "vpc-lattice",
+    },
+    # SageMaker control plane (JSON 1.1) and the Feature Store runtime (rest-json) both sign as
+    # `sagemaker`; one module answers both.
+    "sagemaker": {
+        "target_prefixes": ["SageMaker."],
+        "host_patterns": [r"sagemaker\."],
+        "credential_scope": "sagemaker",
+    },
+    "schemas": {
+        "host_patterns": [r"schemas\."],
+        "path_prefixes": ["/v1/registries"],
+        "credential_scope": "schemas",
+    },
     "kinesisanalyticsv2": {
         "target_prefixes": ["KinesisAnalytics_20180523"],
         "host_patterns": [r"kinesisanalytics\."],
@@ -697,6 +717,17 @@ def _documentdb_claims(params):
     from ministack.services.documentdb import claims_request
 
     return claims_request(params)
+
+
+def service_for_host(host: str) -> str | None:
+    """The service a Host header names, or None. Only a host this stack serves counts, so a
+    customer domain such as ``probe.iot.example.com`` is not IoT; tokens match at a label boundary."""
+    if _host_served_by_stack(host):
+        for svc, patterns in SERVICE_PATTERNS.items():
+            for hp in patterns.get("host_patterns", []):
+                if _anchored_host_pattern(hp).search(host):
+                    return svc
+    return None
 
 
 def detect_service(method: str, path: str, headers: dict, query_params: dict) -> str:
@@ -872,6 +903,8 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
                 "cur": "cur",
                 "budgets": "budgets",
                 "kinesisanalytics": "kinesisanalyticsv2",
+                "vpc-lattice": "vpc-lattice",
+                "schemas": "schemas",
                 "inspector2": "inspector2",
                 "dsql": "dsql",
                 "s3tables": "s3tables",
@@ -1358,17 +1391,9 @@ def detect_service(method: str, path: str, headers: dict, query_params: dict) ->
         if "granite" in path_lower or "cloudwatch" in path_lower:
             return "monitoring"
 
-    # 5. Check host header patterns — only for hosts this stack actually
-    # serves. The patterns are service tokens (``iot\.``, ``logs\.``,
-    # ``email\.`` ...) and a customer domain that happens to contain one
-    # (``probe.iot.example.com``, ``logs.example.com``) must not be routed
-    # into that service; it falls through to the default like any other
-    # unclassified request. Each token is matched at a label boundary.
-    if _host_served_by_stack(host):
-        for svc, patterns in SERVICE_PATTERNS.items():
-            for hp in patterns.get("host_patterns", []):
-                if _anchored_host_pattern(hp).search(host):
-                    return svc
+    # 5. Check host header patterns.
+    if svc := service_for_host(host):
+        return svc
 
     # 6a. A Query-protocol call to a service we don't implement (redshift,
     # elasticbeanstalk, cloudsearch, sdb, importexport, ...) is a POST to the

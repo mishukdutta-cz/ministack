@@ -41,6 +41,7 @@ from ministack.services import s3 as _s3_mod
 from ministack.services import sts as _sts_mod
 
 ENDPOINT = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+_MIN_PART = 5 * 1024 * 1024
 
 # Last-Modified on S3 HTTP responses must be RFC 7231 HTTP-date (AWS / Smithy).
 _RFC7231_LAST_MODIFIED_RE = re.compile(
@@ -598,7 +599,7 @@ def test_s3_multipart_upload(s3):
         Key=key,
         UploadId=upload_id,
         PartNumber=1,
-        Body=b"A" * 100,
+        Body=b"A" * _MIN_PART,
     )
     p2 = s3.upload_part(
         Bucket=bkt,
@@ -620,7 +621,34 @@ def test_s3_multipart_upload(s3):
         },
     )
     resp = s3.get_object(Bucket=bkt, Key=key)
-    assert resp["Body"].read() == b"A" * 100 + b"B" * 100
+    assert resp["Body"].read() == b"A" * _MIN_PART + b"B" * 100
+
+
+def test_s3_multipart_part_below_5_mib_is_entity_too_small(s3):
+    """Every part but the last one listed is at least 5 MiB; a smaller one fails the completion and the upload
+    stays open (AWS capture, 2026-11-25)."""
+    bkt = "intg-s3-mpu-too-small"
+    s3.create_bucket(Bucket=bkt)
+
+    def upload(key, sizes):
+        uid = s3.create_multipart_upload(Bucket=bkt, Key=key)["UploadId"]
+        parts = [{"PartNumber": n, "ETag": s3.upload_part(Bucket=bkt, Key=key, UploadId=uid, PartNumber=n,
+                                                          Body=b"x" * size)["ETag"]} for n, size in enumerate(sizes, 1)]
+        return uid, parts
+
+    uid, parts = upload("small", [_MIN_PART, 1024, 1024])
+    with pytest.raises(ClientError) as exc:
+        s3.complete_multipart_upload(Bucket=bkt, Key="small", UploadId=uid, MultipartUpload={"Parts": parts})
+    err = exc.value.response["Error"]
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert err == {"Code": "EntityTooSmall", "Message": "Your proposed upload is smaller than the minimum allowed size",
+                   "ProposedSize": "1024", "MinSizeAllowed": "5242880", "PartNumber": "2",
+                   "ETag": parts[1]["ETag"].strip('"')}
+    assert len(s3.list_parts(Bucket=bkt, Key="small", UploadId=uid)["Parts"]) == 3
+    # The last part listed may be small, even when parts after it were uploaded.
+    s3.complete_multipart_upload(Bucket=bkt, Key="small", UploadId=uid, MultipartUpload={"Parts": parts[:2]})
+    uid, parts = upload("one", [1024])
+    s3.complete_multipart_upload(Bucket=bkt, Key="one", UploadId=uid, MultipartUpload={"Parts": parts})
 
 def test_s3_abort_multipart_upload(s3):
     bkt = "intg-s3-abortmpu"
@@ -2021,7 +2049,7 @@ def test_s3_batch_delete_enforces_lock(s3):
     resp = s3.delete_objects(Bucket=bkt, Delete={"Objects": [{"Key": "a.txt"}]})
     assert resp["Deleted"][0]["DeleteMarker"] is True
 
-def test_s3_copy_preserves_tags_and_lock(s3):
+def test_s3_copy_preserves_tags_not_lock(s3):
     src = "intg-s3-copy-tag-src"
     dst = "intg-s3-copy-tag-dst"
     s3.create_bucket(Bucket=src, ObjectLockEnabledForBucket=True)
@@ -2038,8 +2066,8 @@ def test_s3_copy_preserves_tags_and_lock(s3):
     tag_map = {t["Key"]: t["Value"] for t in tags["TagSet"]}
     assert tag_map["env"] == "staging"
 
-    hold = s3.get_object_legal_hold(Bucket=dst, Key="copy.txt")
-    assert hold["LegalHold"]["Status"] == "ON"
+    head = s3.head_object(Bucket=dst, Key="copy.txt")
+    assert "ObjectLockLegalHoldStatus" not in head and "ObjectLockMode" not in head
 
 def test_s3_copy_replace_tags(s3):
     bkt = "intg-s3-copy-repl-tag"
@@ -4472,7 +4500,7 @@ def test_s3_multipart_list_parts(s3):
         Key="big.bin",
         UploadId=uid,
         PartNumber=1,
-        Body=b"A" * 50,
+        Body=b"A" * _MIN_PART,
     )
     p2 = s3.upload_part(
         Bucket="qa-s3-listparts",
@@ -4496,6 +4524,41 @@ def test_s3_multipart_list_parts(s3):
             ]
         },
     )
+
+def test_s3_list_parts_next_part_number_marker_on_every_page(s3):
+    """As captured on AWS: NextPartNumberMarker is the last part on the page, or 0 for an empty page."""
+    bucket = f"qa-s3-lp-marker-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    uid = s3.create_multipart_upload(Bucket=bucket, Key="k")["UploadId"]
+    try:
+        for n in (1, 2, 3):
+            s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=n, Body=b"x")
+        cases = [({"MaxParts": 2}, 2, True), ({"MaxParts": 2, "PartNumberMarker": 2}, 3, False),
+                 ({"PartNumberMarker": 10}, 0, False), ({}, 3, False)]
+        for kwargs, marker, truncated in cases:
+            r = s3.list_parts(Bucket=bucket, Key="k", UploadId=uid, **kwargs)
+            assert (r["NextPartNumberMarker"], r["IsTruncated"]) == (marker, truncated), kwargs
+    finally:
+        s3.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_complete_multipart_upload_applies_the_upload_acl(s3):
+    """As captured on AWS: the ACL CreateMultipartUpload names is the completed object's ACL."""
+    bucket = f"qa-s3-mpu-acl-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket, ObjectOwnership="BucketOwnerPreferred")
+    try:
+        log_delivery = "http://acs.amazonaws.com/groups/s3/LogDelivery"
+        uid = s3.create_multipart_upload(Bucket=bucket, Key="k", GrantRead=f'uri="{log_delivery}"')["UploadId"]
+        etag = s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"content")["ETag"]
+        s3.complete_multipart_upload(Bucket=bucket, Key="k", UploadId=uid,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": etag}]})
+        grants = s3.get_object_acl(Bucket=bucket, Key="k")["Grants"]
+        assert [(g["Grantee"].get("URI"), g["Permission"]) for g in grants] == [(log_delivery, "READ")]
+    finally:
+        s3.delete_object(Bucket=bucket, Key="k")
+        s3.delete_bucket(Bucket=bucket)
+
 
 def test_s3_list_multipart_uploads(s3):
     """ListMultipartUploads returns in-progress uploads."""
@@ -6718,7 +6781,7 @@ def test_s3_get_object_part_number(s3):
     bucket = "intg-s3-get-partnumber"
     s3.create_bucket(Bucket=bucket)
     uid = s3.create_multipart_upload(Bucket=bucket, Key="k")["UploadId"]
-    p1 = s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"A" * 100)
+    p1 = s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"A" * _MIN_PART)
     p2 = s3.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=2, Body=b"B" * 50)
     s3.complete_multipart_upload(
         Bucket=bucket, Key="k", UploadId=uid,
@@ -6730,8 +6793,8 @@ def test_s3_get_object_part_number(s3):
     g = s3.get_object(Bucket=bucket, Key="k", PartNumber=1)
     assert g["ResponseMetadata"]["HTTPStatusCode"] == 206
     assert g["PartsCount"] == 2
-    assert g["ContentLength"] == 100
-    assert g["Body"].read() == b"A" * 100
+    assert g["ContentLength"] == _MIN_PART
+    assert g["Body"].read() == b"A" * _MIN_PART
 
 
 def test_s3_list_object_versions_pagination_markers(s3):
@@ -10612,6 +10675,8 @@ def auth_condition_bucket(s3):
 
 
 _ALLOW_ALL_S3 = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]}
+_ALLOW_S3_AND_KMS = {"Version": "2012-10-17", "Statement": [
+    {"Effect": "Allow", "Action": ["s3:*", "kms:GenerateDataKey", "kms:Decrypt"], "Resource": "*"}]}
 
 
 def _assert_s3_condition(auth_enabled, allowed, call):
@@ -10694,7 +10759,7 @@ def test_s3_kms_key_id_condition_contract(auth_enabled, iam_user, s3, kms_client
     completion; no SSE, AES256 or another key is refused.
     """
     meta, alias = kms_key_with_alias
-    user = iam_user(policy=_ALLOW_ALL_S3)
+    user = iam_user(policy=_ALLOW_S3_AND_KMS)
     bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringNotEquals": {_KMS_KEY_ID_CONDITION: meta["Arn"]}})
     s3.put_object(Bucket=bucket, Key="source", Body=b"x")
     client = user.client("s3")
@@ -10736,7 +10801,7 @@ def test_s3_kms_key_id_condition_bucket_default_contract(auth_enabled, iam_user,
     keeps the key it started with after the default changes to AES256.
     """
     meta, _ = kms_key_with_alias
-    user = iam_user(policy=_ALLOW_ALL_S3)
+    user = iam_user(policy=_ALLOW_S3_AND_KMS)
     bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringNotEquals": {_KMS_KEY_ID_CONDITION: meta["Arn"]}})
     s3.put_object(Bucket=bucket, Key="source", Body=b"x")
     s3.put_bucket_encryption(Bucket=bucket, ServerSideEncryptionConfiguration={"Rules": [
@@ -10798,7 +10863,7 @@ def test_s3_kms_key_id_condition_access_point_contract(auth_enabled, iam_user, s
     """
     meta, _ = kms_key_with_alias
     user = iam_user(policy={"Version": "2012-10-17", "Statement": [
-        {"Effect": "Allow", "Action": "s3:*", "Resource": "*"},
+        {"Effect": "Allow", "Action": ["s3:*", "kms:GenerateDataKey", "kms:Decrypt"], "Resource": "*"},
         {"Effect": "Deny", "Action": "s3:PutObject", "Resource": "*",
          "Condition": {"StringNotEquals": {_KMS_KEY_ID_CONDITION: meta["Arn"]}}}]})
     bucket = auth_condition_bucket(user.arn, "s3:GetObject", {"Bool": {"aws:SecureTransport": "true"}})
@@ -11308,6 +11373,231 @@ def test_s3_copy_and_multipart_refuse_object_lock_headers_without_object_lock(s3
     finally:
         for v in s3.list_object_versions(Bucket=bkt).get("Versions", []):
             s3.delete_object(Bucket=bkt, Key=v["Key"], VersionId=v["VersionId"])
+        s3.delete_bucket(Bucket=bkt)
+
+
+def _empty_lock_bucket(s3, bkt):
+    try:
+        locked = bool(s3.get_object_lock_configuration(Bucket=bkt)["ObjectLockConfiguration"])
+    except ClientError:
+        locked = False
+    listed = s3.list_object_versions(Bucket=bkt)
+    for v in listed.get("Versions", []) + listed.get("DeleteMarkers", []):
+        if locked:
+            try:
+                s3.put_object_legal_hold(Bucket=bkt, Key=v["Key"], VersionId=v["VersionId"], LegalHold={"Status": "OFF"})
+            except ClientError:
+                pass
+        s3.delete_object(Bucket=bkt, Key=v["Key"], VersionId=v["VersionId"],
+                         **({"BypassGovernanceRetention": True} if locked else {}))
+    for u in s3.list_multipart_uploads(Bucket=bkt).get("Uploads", []):
+        s3.abort_multipart_upload(Bucket=bkt, Key=u["Key"], UploadId=u["UploadId"])
+    s3.delete_bucket(Bucket=bkt)
+
+
+def _lock_state(s3, bkt, key):
+    head = s3.head_object(Bucket=bkt, Key=key)
+    return head.get("ObjectLockMode"), bool(head.get("ObjectLockRetainUntilDate")), head.get("ObjectLockLegalHoldStatus")
+
+
+def test_s3_copy_object_takes_the_destinations_lock_not_the_sources(s3):
+    """As on AWS: the copy gets the request's lock or the destination's default retention, never the source's."""
+    from datetime import datetime, timedelta, timezone
+
+    tag = _uuid_mod.uuid4().hex[:8]
+    src, plain, deflt = f"intg-s3-cplk-src-{tag}", f"intg-s3-cplk-plain-{tag}", f"intg-s3-cplk-dflt-{tag}"
+    for b in (src, plain, deflt):
+        s3.create_bucket(Bucket=b, ObjectLockEnabledForBucket=True)
+    s3.put_object_lock_configuration(Bucket=deflt, ObjectLockConfiguration={
+        "ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}})
+    until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=2)
+    try:
+        s3.put_object(Bucket=src, Key="locked", Body=b"abc", ObjectLockMode="GOVERNANCE",
+                      ObjectLockRetainUntilDate=until, ObjectLockLegalHoldStatus="ON")
+        s3.put_object(Bucket=src, Key="free", Body=b"abc")
+
+        s3.copy_object(Bucket=plain, Key="c1", CopySource={"Bucket": src, "Key": "locked"})
+        assert _lock_state(s3, plain, "c1") == (None, False, None)
+
+        s3.copy_object(Bucket=deflt, Key="c2", CopySource={"Bucket": src, "Key": "free"})
+        assert _lock_state(s3, deflt, "c2") == ("GOVERNANCE", True, None)
+
+        s3.copy_object(Bucket=plain, Key="c3", CopySource={"Bucket": src, "Key": "free"}, ObjectLockMode="GOVERNANCE",
+                       ObjectLockRetainUntilDate=until, ObjectLockLegalHoldStatus="ON")
+        assert _lock_state(s3, plain, "c3") == ("GOVERNANCE", True, "ON")
+    finally:
+        for b in (src, plain, deflt):
+            _empty_lock_bucket(s3, b)
+
+
+def test_s3_multipart_upload_keeps_the_lock_it_was_created_with(s3):
+    """As on AWS: the completed object carries the retention or legal hold named at CreateMultipartUpload."""
+    from datetime import datetime, timedelta, timezone
+
+    bkt = f"intg-s3-mpulk-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt, ObjectLockEnabledForBucket=True)
+    until = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(days=1)
+    try:
+        for key, lock, expected in (
+            ("ret", {"ObjectLockMode": "GOVERNANCE", "ObjectLockRetainUntilDate": until}, ("GOVERNANCE", True, None)),
+            ("hold", {"ObjectLockLegalHoldStatus": "ON"}, (None, False, "ON")),
+        ):
+            up = s3.create_multipart_upload(Bucket=bkt, Key=key, **lock)["UploadId"]
+            part = s3.upload_part(Bucket=bkt, Key=key, UploadId=up, PartNumber=1, Body=b"x" * 16)
+            version = s3.complete_multipart_upload(Bucket=bkt, Key=key, UploadId=up, MultipartUpload={
+                "Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})["VersionId"]
+            assert _lock_state(s3, bkt, key) == expected
+            with pytest.raises(ClientError) as exc:
+                s3.delete_object(Bucket=bkt, Key=key, VersionId=version)
+            assert exc.value.response["Error"]["Code"] == "AccessDenied"
+    finally:
+        _empty_lock_bucket(s3, bkt)
+
+
+def test_s3_copy_object_destination_conditions(s3):
+    """CopyObject judges If-Match / If-None-Match against the destination, as AWS does."""
+    bkt = f"intg-s3-cpcond-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt)
+    src = {"Bucket": bkt, "Key": "src"}
+    s3.put_object(Bucket=bkt, Key="src", Body=b"new")
+    old = s3.put_object(Bucket=bkt, Key="dst", Body=b"old")["ETag"]
+    zero = '"00000000000000000000000000000000"'
+
+    def refused(**kw):
+        with pytest.raises(ClientError) as exc:
+            s3.copy_object(Bucket=bkt, CopySource=src, **kw)
+        e = exc.value.response
+        return e["Error"]["Code"], e["ResponseMetadata"]["HTTPStatusCode"]
+
+    try:
+        assert refused(Key="absent", IfMatch=zero) == ("NoSuchKey", 404)
+        assert refused(Key="dst", IfMatch=zero) == ("PreconditionFailed", 412)
+        assert refused(Key="dst", IfNoneMatch="*") == ("PreconditionFailed", 412)
+        assert refused(Key="dst", IfMatch="*") == ("NotImplemented", 501)
+        assert refused(Key="dst", IfNoneMatch=zero) == ("NotImplemented", 501)
+        assert s3.get_object(Bucket=bkt, Key="dst")["Body"].read() == b"old"
+        assert "absent" not in [o["Key"] for o in s3.list_objects_v2(Bucket=bkt)["Contents"]]
+
+        s3.copy_object(Bucket=bkt, Key="dst", CopySource=src, IfMatch=old)
+        s3.copy_object(Bucket=bkt, Key="fresh", CopySource=src, IfNoneMatch="*")
+        assert s3.get_object(Bucket=bkt, Key="dst")["Body"].read() == b"new"
+        assert s3.get_object(Bucket=bkt, Key="fresh")["Body"].read() == b"new"
+    finally:
+        for o in s3.list_objects_v2(Bucket=bkt)["Contents"]:
+            s3.delete_object(Bucket=bkt, Key=o["Key"])
+        s3.delete_bucket(Bucket=bkt)
+
+
+def test_s3_copy_object_destination_condition_errors_match_aws(s3):
+    """Recorded on AWS (eu-north-1, 2026-11-22): the 501 comes before the 404, with these extra elements."""
+    bkt = f"intg-s3-cpcond-err-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt)
+    s3.put_object(Bucket=bkt, Key="src", Body=b"new")
+
+    def error(**kw):
+        with pytest.raises(ClientError) as exc:
+            s3.copy_object(Bucket=bkt, Key="absent", CopySource={"Bucket": bkt, "Key": "src"}, **kw)
+        e = exc.value.response["Error"]
+        return {k: v for k, v in e.items()}, exc.value.response["ResponseMetadata"]["HTTPStatusCode"]
+
+    try:
+        for header, kw in (("If-Match", {"IfMatch": "*"}),
+                           ("If-None-Match", {"IfNoneMatch": '"00000000000000000000000000000000"'})):
+            assert error(**kw) == ({
+                "Code": "NotImplemented", "Message": "A header you provided implies functionality that is not implemented",
+                "Header": header, "additionalMessage": f"We don't accept the provided value of {header} header for this API",
+            }, 501)
+        assert error(IfMatch='"00000000000000000000000000000000"') == (
+            {"Code": "NoSuchKey", "Message": "The specified key does not exist.", "Key": "absent"}, 404)
+    finally:
+        s3.delete_object(Bucket=bkt, Key="src")
+        s3.delete_bucket(Bucket=bkt)
+
+
+def test_s3_governance_bypass_needs_an_object_lock_bucket(s3):
+    """Recorded on AWS (eu-north-1, 2026-11-22): DeleteObject with the bypass on a bucket without Object Lock."""
+    bkt = f"intg-s3-bypass-nolock-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt)
+    s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Enabled"})
+    version = s3.put_object(Bucket=bkt, Key="k", Body=b"x")["VersionId"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.delete_object(Bucket=bkt, Key="k", VersionId=version, BypassGovernanceRetention=True)
+        assert ({k: v for k, v in exc.value.response["Error"].items()},
+                exc.value.response["ResponseMetadata"]["HTTPStatusCode"]) == ({
+                    "Code": "InvalidArgument",
+                    "Message": "x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.",
+                    "ArgumentName": "x-amz-bypass-governance-retention"}, 400)
+        assert s3.get_object(Bucket=bkt, Key="k", VersionId=version)["Body"].read() == b"x"
+    finally:
+        s3.delete_object(Bucket=bkt, Key="k", VersionId=version)
+        s3.delete_bucket(Bucket=bkt)
+
+
+def test_s3_object_lock_bucket_refuses_suspended_versioning(s3):
+    """Recorded on AWS (eu-north-1, 2026-11-22)."""
+    bkt = f"intg-s3-lock-susp-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt, ObjectLockEnabledForBucket=True)
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Suspended"})
+        assert ({k: v for k, v in exc.value.response["Error"].items()},
+                exc.value.response["ResponseMetadata"]["HTTPStatusCode"]) == ({
+                    "Code": "InvalidBucketState",
+                    "Message": "An Object Lock configuration is present on this bucket, so the versioning state cannot be "
+                               "changed."}, 409)
+        assert s3.get_bucket_versioning(Bucket=bkt)["Status"] == "Enabled"
+        s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Enabled"})
+    finally:
+        s3.delete_bucket(Bucket=bkt)
+
+
+def test_s3_multipart_upload_takes_the_buckets_default_retention(s3):
+    """Recorded on AWS (eu-north-1, 2026-11-22): no lock headers, bucket default GOVERNANCE 1 day."""
+    bkt = f"intg-s3-mpudflt-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt, ObjectLockEnabledForBucket=True)
+    s3.put_object_lock_configuration(Bucket=bkt, ObjectLockConfiguration={
+        "ObjectLockEnabled": "Enabled", "Rule": {"DefaultRetention": {"Mode": "GOVERNANCE", "Days": 1}}})
+    try:
+        up = s3.create_multipart_upload(Bucket=bkt, Key="mpu")["UploadId"]
+        part = s3.upload_part(Bucket=bkt, Key="mpu", UploadId=up, PartNumber=1, Body=b"x" * 16)
+        s3.complete_multipart_upload(Bucket=bkt, Key="mpu", UploadId=up,
+                                     MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]})
+        assert _lock_state(s3, bkt, "mpu") == ("GOVERNANCE", True, None)
+    finally:
+        _empty_lock_bucket(s3, bkt)
+
+
+def test_s3_copy_object_if_match_on_a_delete_marker_is_no_such_key(s3):
+    bkt = f"intg-s3-cpcond-dm-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt)
+    s3.put_bucket_versioning(Bucket=bkt, VersioningConfiguration={"Status": "Enabled"})
+    s3.put_object(Bucket=bkt, Key="src", Body=b"new")
+    etag = s3.put_object(Bucket=bkt, Key="dst", Body=b"old")["ETag"]
+    s3.delete_object(Bucket=bkt, Key="dst")
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.copy_object(Bucket=bkt, Key="dst", CopySource={"Bucket": bkt, "Key": "src"}, IfMatch=etag)
+        assert exc.value.response["Error"]["Code"] == "NoSuchKey"
+    finally:
+        _empty_lock_bucket(s3, bkt)
+
+
+def test_s3_upload_part_copy_refuses_another_keys_upload(s3):
+    """As on AWS, and as UploadPart already does: an upload ID names one key's upload."""
+    bkt = f"intg-s3-upc-key-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bkt)
+    s3.put_object(Bucket=bkt, Key="src", Body=b"x" * 16)
+    up = s3.create_multipart_upload(Bucket=bkt, Key="a")["UploadId"]
+    try:
+        with pytest.raises(ClientError) as exc:
+            s3.upload_part_copy(Bucket=bkt, Key="b", UploadId=up, PartNumber=2, CopySource={"Bucket": bkt, "Key": "src"})
+        assert (exc.value.response["Error"]["Code"], exc.value.response["ResponseMetadata"]["HTTPStatusCode"]) == (
+            "NoSuchUpload", 404)
+        assert s3.list_parts(Bucket=bkt, Key="a", UploadId=up).get("Parts", []) == []
+    finally:
+        s3.abort_multipart_upload(Bucket=bkt, Key="a", UploadId=up)
+        s3.delete_object(Bucket=bkt, Key="src")
         s3.delete_bucket(Bucket=bkt)
 
 
@@ -13674,3 +13964,302 @@ def test_s3_kms_writes_to_another_accounts_bucket_contract(auth_enabled):
         for item in owner.list_objects_v2(Bucket=bucket).get("Contents", []):
             owner.delete_object(Bucket=bucket, Key=item["Key"])
         owner.delete_bucket(Bucket=bucket)
+
+
+@pytest.mark.auth_contract
+def test_s3_signature_condition_keys_contract(auth_enabled, iam_user, auth_condition_bucket):
+    """s3:signatureversion and s3:authType hold AWS's values for a SigV4 header-signed request."""
+    user = iam_user(policy=_ALLOW_ALL_S3)
+    client = user.client("s3")
+    for condition, allowed in (({"StringNotEquals": {"s3:signatureversion": "AWS4-HMAC-SHA256"}}, True),
+                               ({"StringNotEquals": {"s3:authType": "REST-HEADER"}}, True),
+                               ({"StringEquals": {"s3:authType": "REST-QUERY-STRING"}}, True),
+                               ({"NumericGreaterThan": {"s3:signatureAge": "600000"}}, True),
+                               ({"StringEquals": {"s3:signatureversion": "AWS4-HMAC-SHA256"}}, False)):
+        bucket = auth_condition_bucket(user.arn, "s3:PutObject", condition)
+        _assert_s3_condition(auth_enabled, allowed, lambda: client.put_object(Bucket=bucket, Key="sig", Body=b"x"))
+
+
+@pytest.mark.auth_contract
+def test_s3_storage_class_and_request_tag_condition_contract(auth_enabled, iam_user, auth_condition_bucket):
+    user = iam_user(policy=_ALLOW_ALL_S3)
+    client = user.client("s3")
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringNotEquals": {"s3:x-amz-storage-class": "STANDARD"}})
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(
+        Bucket=bucket, Key="standard", Body=b"x", StorageClass="STANDARD"))
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(
+        Bucket=bucket, Key="ia", Body=b"x", StorageClass="STANDARD_IA"))
+    bucket = auth_condition_bucket(user.arn, "s3:PutObject", {"StringNotEquals": {"s3:RequestObjectTag/env": "prod"}})
+    _assert_s3_condition(auth_enabled, True, lambda: client.put_object(
+        Bucket=bucket, Key="prod", Body=b"x", Tagging="env=prod&team=a"))
+    _assert_s3_condition(auth_enabled, False, lambda: client.put_object(
+        Bucket=bucket, Key="dev", Body=b"x", Tagging="env=dev"))
+
+
+
+def test_s3_mrap_list_skips_nothing_when_one_is_deleted_between_pages(s3control_dns, mrap_members):
+    """The page token marks the last access point returned, so deleting one mid-listing skips no other."""
+    _, use1_bucket, _, euw1_bucket = mrap_members
+    ctl = _regional_client("s3control", "us-west-2")
+    names = [_mrap_name() for _ in range(3)]
+    for name in names:
+        assert _mrap_create(ctl, name, [use1_bucket, euw1_bucket])["RequestStatus"] == "SUCCEEDED"
+    deleted = set()
+    try:
+        listed, token = [], None
+        while True:
+            page = ctl.list_multi_region_access_points(
+                AccountId=_ACCOUNT, MaxResults=1, **({"NextToken": token} if token else {}))
+            listed += [a["Name"] for a in page["AccessPoints"]]
+            if listed and listed[-1] in names and not deleted:
+                _mrap_delete(ctl, listed[-1])
+                deleted.add(listed[-1])
+            token = page.get("NextToken")
+            if not token:
+                break
+        assert set(names) <= set(listed)
+    finally:
+        for name in set(names) - deleted:
+            _mrap_delete(ctl, name)
+
+
+@pytest.mark.auth_contract
+def test_s3_bucket_policy_naming_a_user_or_role_of_another_account_contract(auth_enabled):
+    """A bucket policy naming a role or user of another account grants that principal only (AWS capture, #2692)."""
+    if not auth_enabled:
+        pytest.skip("needs AUTH=true")
+    import json as _json
+    from botocore.exceptions import ClientError
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def client(svc, key, secret="test", token=None):
+        return boto3.client(svc, endpoint_url=endpoint, region_name="us-east-1", aws_access_key_id=key,
+                            aws_secret_access_key=secret, aws_session_token=token)
+
+    owner, other = "111122223333", "444455556666"
+    suffix = uuid.uuid4().hex[:8]
+    iam_b, s3_a = client("iam", other), client("s3", owner)
+    allow_all = _json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:*", "Resource": "*"}]})
+    user = f"xs3-user-{suffix}"
+    iam_b.create_user(UserName=user)
+    iam_b.put_user_policy(UserName=user, PolicyName="s3", PolicyDocument=allow_all)
+    key = iam_b.create_access_key(UserName=user)["AccessKey"]
+    user_s3 = client("s3", key["AccessKeyId"], key["SecretAccessKey"])
+    role = f"xs3-role-{suffix}"
+    role_arn = iam_b.create_role(RoleName=role, AssumeRolePolicyDocument=_json.dumps({"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Principal": {"AWS": f"arn:aws:iam::{other}:root"}, "Action": "sts:AssumeRole"}]}))["Role"]["Arn"]
+    iam_b.put_role_policy(RoleName=role, PolicyName="s3", PolicyDocument=allow_all)
+    creds = client("sts", other).assume_role(RoleArn=role_arn, RoleSessionName="my-session")["Credentials"]
+    role_s3 = client("s3", creds["AccessKeyId"], creds["SecretAccessKey"], creds["SessionToken"])
+    user_arn = f"arn:aws:iam::{other}:user/{user}"
+    session_arn = f"arn:aws:sts::{other}:assumed-role/{role}/my-session"
+
+    for principal, granted, refused, refused_arn in ((role_arn, role_s3, user_s3, user_arn),
+                                                    (user_arn, user_s3, role_s3, session_arn)):
+        bucket = f"xs3-{uuid.uuid4().hex[:10]}"
+        s3_a.create_bucket(Bucket=bucket)
+        s3_a.put_object(Bucket=bucket, Key="seed.txt", Body=b"seed")
+        s3_a.put_bucket_policy(Bucket=bucket, Policy=_json.dumps({"Version": "2012-10-17", "Statement": [{
+            "Effect": "Allow", "Principal": {"AWS": principal}, "Action": ["s3:PutObject", "s3:GetObject"],
+            "Resource": f"arn:aws:s3:::{bucket}/*"}]}))
+        granted.put_object(Bucket=bucket, Key="from-b.txt", Body=b"x")
+        assert granted.get_object(Bucket=bucket, Key="seed.txt")["Body"].read() == b"seed"
+        for action, call in (("s3:PutObject", lambda: refused.put_object(Bucket=bucket, Key="from-b.txt", Body=b"x")),
+                             ("s3:GetObject", lambda: refused.get_object(Bucket=bucket, Key="seed.txt"))):
+            with pytest.raises(ClientError) as exc:
+                call()
+            k = "from-b.txt" if action == "s3:PutObject" else "seed.txt"
+            assert (exc.value.response["ResponseMetadata"]["HTTPStatusCode"], exc.value.response["Error"]["Code"],
+                    exc.value.response["Error"]["Message"]) == (
+                403, "AccessDenied", f'User: {refused_arn} is not authorized to perform: {action} on resource: '
+                f'"arn:aws:s3:::{bucket}/{k}" because no resource-based policy allows the {action} action')
+
+
+
+def test_s3_expired_presigned_url_error_carries_the_expiry_and_server_time(s3):
+    """AWS's body: Code, Message, X-Amz-Expires, Expires, ServerTime, RequestId; no Resource (capture 2026-11-18)."""
+    import time as _time
+    import xml.etree.ElementTree as _ET
+    from datetime import timedelta as _td
+
+    bucket = f"presign-expired-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        v4 = boto3.client("s3", endpoint_url=ENDPOINT, region_name="us-east-1", aws_access_key_id="test",
+                          aws_secret_access_key="test", config=Config(signature_version="s3v4"))
+        url = v4.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": "k"}, ExpiresIn=1)
+        _time.sleep(2.5)
+        r = requests.get(url)
+        root = _ET.fromstring(r.content)
+        signed = datetime.strptime(dict(parse_qsl(urlsplit(url).query))["X-Amz-Date"], "%Y%m%dT%H%M%SZ")
+        assert r.status_code == 403
+        assert [c.tag for c in root] == ["Code", "Message", "X-Amz-Expires", "Expires", "ServerTime", "RequestId"]
+        assert (root.findtext("Code"), root.findtext("Message"), root.findtext("X-Amz-Expires")) == (
+            "AccessDenied", "Request has expired", "1")
+        assert root.findtext("Expires") == (signed + _td(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        assert root.findtext("ServerTime") > root.findtext("Expires")
+    finally:
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_expected_bucket_owner(s3):
+    """Recorded on AWS (eu-north-1, 2026-11-18)."""
+    bucket = f"ebo-{uuid.uuid4().hex[:10]}"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_object(Bucket=bucket, Key="k", Body=b"x", ExpectedBucketOwner="000000000000")
+    with pytest.raises(ClientError) as exc:
+        s3.get_object(Bucket=bucket, Key="k", ExpectedBucketOwner="111111111111")
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 403
+    assert exc.value.response["Error"]["Code"] == "AccessDenied"
+    assert exc.value.response["Error"]["Message"] == "Access Denied"
+    with pytest.raises(ClientError) as exc:
+        s3.copy_object(Bucket=bucket, Key="k2", CopySource={"Bucket": bucket, "Key": "k"},
+                       ExpectedSourceBucketOwner="111111111111")
+    assert exc.value.response["Error"]["Code"] == "AccessDenied"
+    with pytest.raises(ClientError) as exc:
+        s3.list_objects_v2(Bucket=bucket, ExpectedBucketOwner="not-an-account")
+    assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+    assert exc.value.response["Error"]["Code"] == "InvalidBucketOwnerAWSAccountID"
+
+
+def test_s3_sse_kms_needs_kms_permissions(auth):
+    """Recorded on AWS (eu-north-1, 2026-11-18): SSE-KMS writes need kms:GenerateDataKey, reads kms:Decrypt."""
+    import xml.etree.ElementTree as ET
+
+    from ministack.services import kms as kms_svc
+
+    key_arn = json.loads(kms_svc._create_key({})[2])["KeyMetadata"]["Arn"]
+    bucket = f"ssekms-{uuid.uuid4().hex[:8]}"
+    assert _root_request("PUT", f"/{bucket}")[0] == 200
+    sse = {"x-amz-server-side-encryption": "aws:kms", "x-amz-server-side-encryption-aws-kms-key-id": key_arn}
+    assert _root_request("PUT", f"/{bucket}/k", b"x")[0] == 200
+    key, user = inprocess_iam_user(_ALLOW_S3)
+    status, _headers, body = routed_request(key, "s3", "PUT", f"/{bucket}/enc", b"x", headers=sse)
+    assert status == 403 and ET.fromstring(body).findtext("Message") == (
+        f"User: {user} is not authorized to perform: kms:GenerateDataKey on resource: {key_arn} "
+        "because no identity-based policy allows the kms:GenerateDataKey action")
+    assert routed_request(key, "s3", "PUT", f"/{bucket}/plain", b"x")[0] == 200
+
+    both = {"Version": "2012-10-17", "Statement": [
+        {"Effect": "Allow", "Action": ["s3:*", "kms:GenerateDataKey"], "Resource": "*"}]}
+    key, user = inprocess_iam_user(both)
+    assert routed_request(key, "s3", "PUT", f"/{bucket}/enc", b"x", headers=sse)[0] == 200
+    status, _headers, body = routed_request(key, "s3", "GET", f"/{bucket}/enc")
+    assert status == 403 and ET.fromstring(body).findtext("Message") == (
+        f"User: {user} is not authorized to perform: kms:Decrypt on resource: {key_arn} "
+        "because no identity-based policy allows the kms:Decrypt action")
+    assert routed_request(key, "s3", "HEAD", f"/{bucket}/enc")[0] == 200
+
+
+def test_s3_multipart_full_object_checksum_type(s3):
+    """CreateMultipartUpload honours x-amz-checksum-type: a FULL_OBJECT upload completes with the checksum of the
+    whole object, CRC64NVME defaults to FULL_OBJECT and refuses COMPOSITE."""
+    import base64
+    import hashlib
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"mpu-full-object-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        with pytest.raises(ClientError) as exc:
+            client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm="CRC64NVME",
+                                           ChecksumType="COMPOSITE")
+        assert exc.value.response["Error"]["Code"] == "InvalidRequest"
+        assert exc.value.response["Error"]["Message"] == (
+            "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.")
+        # eu-north-1 capture: the other refusals at create.
+        for kwargs, message in (
+                ({"ChecksumAlgorithm": "SHA256", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha256 checksum algorithm."),
+                ({"ChecksumAlgorithm": "SHA1", "ChecksumType": "FULL_OBJECT"},
+                 "The FULL_OBJECT checksum type cannot be used with the sha1 checksum algorithm."),
+                ({"ChecksumType": "FULL_OBJECT"},
+                 "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.")):
+            with pytest.raises(ClientError) as exc:
+                client.create_multipart_upload(Bucket=bucket, Key="k", **kwargs)
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "InvalidRequest", message)
+
+        bodies = [b"a" * (5 * 1024 * 1024), b"b" * 1000]
+        whole_crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(b"".join(bodies)))).decode()
+        whole_crc64 = base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(bodies[1]))).decode()
+        wrong = {"CRC32": base64.b64encode(struct.pack(">I", zlib.crc32(b"x"))).decode(),
+                 "CRC64NVME": base64.b64encode(struct.pack(">Q", _crc64nvme_bitwise(b"x"))).decode()}
+        for algorithm, checksum_type, parts, expected in (
+                ("CRC32", "FULL_OBJECT", bodies, whole_crc32),
+                ("CRC64NVME", None, bodies[1:], whole_crc64)):
+            kwargs = {"ChecksumType": checksum_type} if checksum_type else {}
+            mpu = client.create_multipart_upload(Bucket=bucket, Key="k", ChecksumAlgorithm=algorithm, **kwargs)
+            assert (mpu["ChecksumAlgorithm"], mpu["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            uid = mpu["UploadId"]
+            etags = [client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=n, Body=body)["ETag"]
+                     for n, body in enumerate(parts, 1)]
+            listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+            assert (listed["ChecksumAlgorithm"], listed["ChecksumType"]) == (algorithm, "FULL_OBJECT")
+            with pytest.raises(ClientError) as exc:
+                client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=b"x",
+                                   ChecksumSHA256=base64.b64encode(hashlib.sha256(b"x").digest()).decode())
+            assert exc.value.response["Error"]["Message"] == (
+                f"Checksum Type mismatch occurred, expected checksum Type: {algorithm.lower()}, "
+                f"actual checksum Type: sha256")
+            parts_done = [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]
+            with pytest.raises(ClientError) as exc:
+                client.complete_multipart_upload(Bucket=bucket, Key="k", UploadId=uid,
+                                                 **{f"Checksum{algorithm}": wrong[algorithm]},
+                                                 MultipartUpload={"Parts": parts_done})
+            assert (exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]) == (
+                "BadDigest", f"The {algorithm.lower()} you specified did not match the calculated checksum.")
+            done = client.complete_multipart_upload(
+                Bucket=bucket, Key="k", UploadId=uid, **{f"Checksum{algorithm}": expected},
+                MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in enumerate(etags, 1)]})
+            assert (done[f"Checksum{algorithm}"], done["ChecksumType"]) == (expected, "FULL_OBJECT")
+            head = client.head_object(Bucket=bucket, Key="k", ChecksumMode="ENABLED")
+            assert (head[f"Checksum{algorithm}"], head["ChecksumType"]) == (expected, "FULL_OBJECT")
+            attributes = client.get_object_attributes(Bucket=bucket, Key="k", ObjectAttributes=["Checksum", "ObjectParts"])
+            assert attributes["Checksum"] == {f"Checksum{algorithm}": expected, "ChecksumType": "FULL_OBJECT"}
+            assert attributes["ObjectParts"] == {"TotalPartsCount": len(parts)}
+    finally:
+        s3.delete_object(Bucket=bucket, Key="k")
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_s3_list_parts_checksums_follow_the_upload(s3):
+    """ListParts lists part checksums and the upload's ChecksumAlgorithm and ChecksumType only for an upload
+    created with an algorithm."""
+    import base64
+    import struct
+    import zlib
+
+    from botocore.exceptions import ClientError
+
+    client = make_client("s3", {"request_checksum_calculation": "when_required"})
+    bucket = f"list-parts-checksums-{_uuid_mod.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    body = b"x" * 1024
+    crc32 = base64.b64encode(struct.pack(">I", zlib.crc32(body))).decode()
+    try:
+        for create_kwargs, top, part in (({}, {}, {}),
+                                         ({"ChecksumAlgorithm": "CRC32"},
+                                          {"ChecksumAlgorithm": "CRC32", "ChecksumType": "COMPOSITE"},
+                                          {"ChecksumCRC32": crc32})):
+            uid = client.create_multipart_upload(Bucket=bucket, Key="k", **create_kwargs)["UploadId"]
+            try:
+                if create_kwargs:
+                    with pytest.raises(ClientError) as exc:
+                        client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body)
+                    assert exc.value.response["Error"]["Message"] == (
+                        "Checksum Type mismatch occurred, expected checksum Type: crc32, actual checksum Type: null")
+                sent = client.upload_part(Bucket=bucket, Key="k", UploadId=uid, PartNumber=1, Body=body,
+                                          ChecksumCRC32=crc32)
+                assert sent["ChecksumCRC32"] == crc32
+                listed = client.list_parts(Bucket=bucket, Key="k", UploadId=uid)
+                assert {k: v for k, v in listed.items() if k.startswith("Checksum")} == top
+                assert {k: v for k, v in listed["Parts"][0].items() if k.startswith("Checksum")} == part
+            finally:
+                client.abort_multipart_upload(Bucket=bucket, Key="k", UploadId=uid)
+    finally:
+        s3.delete_bucket(Bucket=bucket)

@@ -452,6 +452,43 @@ def resolve_key_for_s3(key_ref):
     return arn, None
 
 
+_SQS_KMS_ERRORS = {
+    "Disabled": ("KmsDisabled", "DisabledException", "{arn} is disabled."),
+    "PendingDeletion": ("KmsInvalidState", "KMSInvalidStateException", "{arn} is pending deletion."),
+    "PendingImport": ("KmsInvalidState", "KMSInvalidStateException", "{arn} is pending import."),
+}
+
+
+def _sqs_kms_message(text, kms_code):
+    return f"{text} (Service: AWSKMS; Status Code: 400; Error Code: {kms_code}; Request ID: {new_uuid()}; Proxy: null)"
+
+
+def sqs_key_error(key_ref):
+    """``(SQS error shape, message)`` when KMS refuses SQS a data key for *key_ref*, else None."""
+    region, account = get_region(), get_account_id()
+    if key_ref in ("alias/aws/sqs", f"arn:aws:kms:{region}:{account}:alias/aws/sqs"):
+        return None
+    if key_ref in (_AWS_S3_ALIAS, f"arn:aws:kms:{region}:{account}:{_AWS_S3_ALIAS}"):
+        from ministack.core.iam_evaluator import caller_arn
+        return "KmsAccessDenied", _sqs_kms_message(
+            f"User: {caller_arn()} is not authorized to perform: kms:GenerateDataKey on resource: "
+            f"{aws_managed_s3_key()['Arn']} because no resource-based policy allows the kms:GenerateDataKey action",
+            "AccessDeniedException")
+    if not key_ref.startswith(("arn:", "alias/")) and not _KEY_ID_RE.fullmatch(key_ref):
+        return "KmsNotFound", _sqs_kms_message(f"Invalid keyId {key_ref}", "NotFoundException")
+    arn, err = _s3_key_arn(key_ref)
+    if err:
+        if err[0] == "AccessDenied":
+            return "KmsAccessDenied", _sqs_kms_message(err[1], "AccessDeniedException")
+        return "KmsNotFound", _sqs_kms_message(err[1], "NotFoundException")
+    rec = _keys.get(arn.rsplit("/", 1)[-1]) if arn.split(":")[4] == account else _foreign_key(arn)[1]
+    shape = _SQS_KMS_ERRORS.get((rec or {}).get("KeyState"))
+    if shape is None:
+        return None
+    sqs_code, kms_code, text = shape
+    return sqs_code, _sqs_kms_message(text.format(arn=arn), kms_code)
+
+
 def _key_ref_from_arn(key_id_or_arn):
     try:
         spec = parse_arn(key_id_or_arn)
@@ -579,6 +616,46 @@ def key_policy_allows_caller(rec, action, caller=None):
     ctx = EvalContext(principal_arn=caller, principal_type=principal_type, principal_account=caller.split(":")[4],
                       action=f"kms:{action}", resource_arn=rec["Arn"], region=get_region())
     return evaluate_resource_policy(rec.get("Policy") or "", ctx).decision == "Allow"
+
+
+def held_key_state(key_ref):
+    """KeyState of the key *key_ref* names in this account and region, or None when MiniStack does not hold it."""
+    rec = _resolve_key(key_ref)
+    return rec["KeyState"] if rec else None
+
+
+def held_key_disabled_for(key_ref):
+    """Seconds since DisableKey on the held key *key_ref*, or None when it is not disabled by DisableKey."""
+    rec = _resolve_key(key_ref)
+    if not rec or rec["KeyState"] != "Disabled" or "DisabledAt" not in rec:
+        return None
+    return time.time() - rec["DisabledAt"]
+
+
+def held_key_state_error(key_ref):
+    """``(error code, message)`` KMS answers a cryptographic call on the held key *key_ref* in this state, or None."""
+    rec = _resolve_key(key_ref)
+    if rec is None:
+        return None
+    state = rec["KeyState"]
+    if state == "Disabled":
+        return "DisabledException", f"{rec['Arn']} is disabled."
+    if state in ("PendingDeletion", "PendingImport"):
+        return "KMSInvalidStateException", f"{rec['Arn']} is {'pending deletion' if state == 'PendingDeletion' else 'pending import'}."
+    return None
+
+
+def key_policy_names(key_ref, action, principal_arn):
+    """Whether the key policy of the customer managed key *key_ref* allows *principal_arn* ``kms:<action>`` by naming
+    it; an account principal only delegates to IAM. An AWS managed or unheld key returns True."""
+    from ministack.core.iam_evaluator import EvalContext, evaluate_resource_policy
+    rec = _resolve_key(key_ref)
+    if rec is None or rec.get("KeyManager") == "AWS":
+        return True
+    ctx = EvalContext(principal_arn=principal_arn, principal_type="AssumedRole",
+                      principal_account=principal_arn.split(":")[4], action=f"kms:{action}",
+                      resource_arn=rec["Arn"], region=get_region())
+    return evaluate_resource_policy(rec.get("Policy") or "", ctx, named_only=True).decision == "Allow"
 
 
 def _resolve_key(key_id_or_arn):
@@ -2057,6 +2134,14 @@ def _get_key_rotation_status(data):
 # ---- Key Policy ----
 
 
+def is_customer_key(key_arn: str) -> bool:
+    """Whether an ARN names a customer managed key, this account's or another's."""
+    owner, rec = _foreign_key(key_arn)
+    if not owner:
+        rec = _resolve_key(key_arn)
+    return bool(rec) and rec.get("KeyManager", "CUSTOMER") == "CUSTOMER"
+
+
 def key_policy_for_arn(resource_arn: str) -> tuple[str, str] | None:
     """The key policy and owner account, for the identity check."""
     owner, rec = _foreign_key(resource_arn)
@@ -2100,6 +2185,7 @@ def _enable_key(data):
         return _key_not_found(data.get('KeyId', ''))
     rec["Enabled"] = True
     rec["KeyState"] = "Enabled"
+    rec.pop("DisabledAt", None)
     return json_response({})
 
 
@@ -2109,6 +2195,7 @@ def _disable_key(data):
         return _key_not_found(data.get('KeyId', ''))
     rec["Enabled"] = False
     rec["KeyState"] = "Disabled"
+    rec.setdefault("DisabledAt", time.time())
     return json_response({})
 
 

@@ -69,6 +69,7 @@ class EvalResult:
     matched_sid: str = ""
     reason: str = ""
     resource_policy_arn: str = ""  # set when the resource's own policy denied
+    no_resource_allow: bool = False  # the identity allowed; another account's resource policy did not
 
 
 @dataclass
@@ -200,7 +201,7 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
     """Resolve a global condition context key to its value."""
     k = key.lower()
     if k == "aws:principalarn":
-        return ctx.principal_arn
+        return ctx.principal_keys.get(k, ctx.principal_arn)
     if k == "aws:principalaccount":
         return ctx.principal_account
     if k == "aws:principaltype":
@@ -233,6 +234,8 @@ def _resolve_condition_key(key: str, ctx: EvalContext) -> Any:
         # role conditions its S3 grant on this key, so leaving it unresolved
         # denied every `cdk deploy` under AUTH=true.
         return _account_from_arn(ctx.resource_arn) or ctx.principal_account
+    if k == "aws:principalisawsservice" and ctx.principal_type == "Service":
+        return "true"
     if k in ctx.principal_keys:
         return ctx.principal_keys[k]
     if k in ctx.service_context:
@@ -632,12 +635,30 @@ _request_caller_arn: contextvars.ContextVar[str] = contextvars.ContextVar(
     "ministack_request_caller_arn", default="")
 
 
+_request_policy_keys: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
+    "ministack_request_policy_keys", default=None)
+
+
 def pin_request_caller(headers: dict, query_params: dict | None = None) -> None:
     """Remember the caller's principal ARN for this request's policy checks."""
     from ministack.app import AUTH
     if not AUTH:
         return
     _request_caller_arn.set(request_caller_arn(headers, query_params))
+
+
+def request_policy_context(action: str, resource_arn: str) -> EvalContext:
+    """The request's caller and condition keys, for a service's own check of a resource policy."""
+    from ministack.core.responses import get_account_id, get_region
+
+    pinned = _request_policy_keys.get()
+    if pinned is not None and pinned[0] == caller_arn():
+        arn, principal_type, account, principal_keys, context = pinned
+        return EvalContext(principal_arn=arn, principal_type=principal_type, principal_account=account,
+                           action=action, resource_arn=resource_arn, region=get_region(),
+                           service_context=dict(context), principal_keys=principal_keys)
+    return EvalContext(principal_arn=caller_arn(), principal_type="Root", principal_account=get_account_id(),
+                       action=action, resource_arn=resource_arn, region=get_region())
 
 
 def pin_request_origin(source_ip: str, secure_transport: bool) -> None:
@@ -780,7 +801,10 @@ def combine_resource_policy(identity: EvalResult, ctx: EvalContext,
                 within_limits
                 or evaluate_resource_policy(policy, ctx, direct_only=True).decision == "Allow"):
             return named
-    return resource if identity.decision == "Allow" else identity
+    if identity.decision == "Allow":
+        resource.no_resource_allow = True
+        return resource
+    return identity
 
 
 # Services whose resources carry their own policy: the module and the function
@@ -795,7 +819,12 @@ _RESOURCE_POLICY_LOOKUPS = {
     "kms": ("kms", "key_policy_for_arn"),
     "apigateway": ("apigateway_v1", "rest_api_policy_for_arn"),
     "kinesis": ("kinesis", "stream_policy_for_arn"),
+    "dynamodb": ("dynamodb", "table_policy_for_arn"),
 }
+
+_DYNAMODB_ITEM_ACTIONS = frozenset(f"dynamodb:{a}" for a in (
+    "GetItem", "PutItem", "UpdateItem", "DeleteItem", "Query", "Scan", "BatchGetItem", "BatchWriteItem",
+    "ConditionCheckItem"))
 
 # A key policy must allow even the owner's own users and roles.
 _POLICY_REQUIRED = frozenset({"kms"})
@@ -1169,14 +1198,16 @@ def _principal_keys(credential: ResolvedCredential) -> dict[str, Any]:
     from ministack.services import iam as iam_svc
     from ministack.services import sts as sts_svc
 
-    keys: dict[str, Any] = {"aws:userid": credential.principal_id}
+    keys: dict[str, Any] = {"aws:userid": credential.principal_id, "aws:principalisawsservice": "false"}
     entity = {}
     if credential.principal_type == "User":
         keys["aws:username"] = credential.principal_name
         entity = iam_svc._users.get_scoped(credential.account_id, None, credential.principal_name)
     elif credential.principal_type == "AssumedRole":
-        entity = iam_svc._roles.get_scoped(
-            credential.account_id, None, _role_name_from_assumed_arn(credential.principal_arn))
+        role_name = _role_name_from_assumed_arn(credential.principal_arn)
+        entity = iam_svc._roles.get_scoped(credential.account_id, None, role_name)
+        # aws:PrincipalArn of a role session is the role's ARN, path included.
+        keys["aws:principalarn"] = (entity or {}).get("Arn") or f"arn:aws:iam::{credential.account_id}:role/{role_name}"
     tags = list((entity or {}).get("Tags") or [])
     session = sts_svc._sessions.get(credential.access_key_id)
     if session is not None:
@@ -1693,6 +1724,7 @@ def enforce(access_key_id: str, iam_action: str, service: str,
     context = {key.lower(): value for key, value in (service_context or {}).items()}
     # A request that names no tags has no aws:TagKeys.
     context.setdefault("aws:tagkeys", None)
+    _request_policy_keys.set((principal.arn, principal.type, principal.account, principal.keys, context))
 
     # Root principal: no identity policy limits it, but an explicit Deny in a bucket policy does,
     # except on the bucket policy itself for the bucket owner's root (captured on AWS).
@@ -1728,6 +1760,23 @@ def enforce(access_key_id: str, iam_action: str, service: str,
                 return None
             if result.decision == "Deny":
                 result.resource_policy_arn = resource_arn
+            result.principal_arn = principal.arn
+            return result
+        if service == "dynamodb":
+            # Another account's table needs its resource policy, even for that account's root (AWS capture).
+            found = _resource_policy(service, resource_arn)
+            if found is None:
+                return None
+            root_ctx = EvalContext(principal_arn=principal.arn, principal_type=principal.type,
+                                   principal_account=principal.account, action=iam_action, resource_arn=resource_arn,
+                                   region=region, service_context=context, principal_keys=principal.keys)
+            result = evaluate_resource_policy(found[0] if iam_action in _DYNAMODB_ITEM_ACTIONS else "", root_ctx)
+            if result.decision == "Allow":
+                return None
+            if result.decision == "Deny":
+                result.resource_policy_arn = resource_arn
+            else:
+                result.no_resource_allow = True
             result.principal_arn = principal.arn
             return result
         if service != "s3" or "s3:dataaccesspointarn" in context:
@@ -1768,8 +1817,12 @@ def enforce(access_key_id: str, iam_action: str, service: str,
         result.principal_arn = principal.arn
         return result
     found = _resource_policy(service, resource_arn)
+    if found is not None and service == "dynamodb" and iam_action not in _DYNAMODB_ITEM_ACTIONS:
+        found = ("", found[1])  # Only item calls reach another account's table by its ARN.
     if found is not None and service == "s3" and "MultiRegionAccessPoint" in iam_action:
         found = None  # The MRAP policy governs data requests, not S3 Control's MRAP calls.
+    if found is not None and service == "sns" and context.get("ministack:subscriptionowner") == principal.account:
+        found = None  # The subscription's owner needs only its identity policy, even on another account's topic.
     if found is None and service == "s3" and context.get("ministack:s3foreignstep") == "bucket":
         # The owner's bucket policy, for a PutObject through the owner's access point.
         from ministack.services.s3 import bucket_policy_for_owner

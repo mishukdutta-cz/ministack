@@ -1,14 +1,19 @@
 import copy
+import http.client
 import json
 import os
+import threading
 import time
+import uuid
 import uuid as _uuid_mod
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
 import pytest
 from botocore.exceptions import ClientError
-from conftest import LoopProbe
+from conftest import LoopProbe, make_client
 
 from ministack.services import ecs as ecs_service
 
@@ -3392,6 +3397,23 @@ def test_ecs_task_runs_on_its_declared_runtime_platform(cpu_architecture, expect
     assert kwargs.get("platform") == expected_platform
 
 
+def test_ecs_container_runs_its_definitions_user():
+    """A container definition's user replaces the image's, as on ECS; absent, the image's stays."""
+    def build(cdef):
+        return ecs_service._build_run_kwargs(
+            {"name": "app", "image": "busybox:latest", **cdef}, {"networkMode": "bridge"}, {}, {}, None, False,
+            "task1234", "arn:aws:ecs:us-east-1:000000000000:task/c/task1234", None,
+            "arn:aws:ecs:us-east-1:000000000000:cluster/c",
+        )
+
+    init = build({"entryPoint": ["/usr/local/bin/init-volumes"], "user": "0", "command": ["--seed"]})
+    assert init["entrypoint"] == ["/usr/local/bin/init-volumes"]
+    assert init["user"] == "0"
+    assert init["command"] == ["--seed"]
+    plain = build({})
+    assert "entrypoint" not in plain and "user" not in plain
+
+
 # ---- Forced rolling deployments (simulated workers, no Docker) ----
 def _decoded(response):
     assert response[0] == 200, response
@@ -4591,3 +4613,566 @@ def test_ecr_held_image_from_another_account_needs_its_repository_policy(auth_en
         with request_scope("222233334444", "us-east-1"):
             ecr._repositories.pop("shared", None)
             ecr._repo_policies.pop("shared", None)
+
+
+# ---------------------------------------------------------------------------
+# ListServiceDeployments / DescribeServiceDeployments
+#
+# Shapes, filters and error messages follow a real AWS capture (us-east-1,
+# 2026-11-09): ministackorg/ministack#2629.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def deployment_service(ecs):
+    name = f"sd-{_uuid_mod.uuid4().hex[:8]}"
+    ecs.create_cluster(clusterName=name)
+    td = ecs.register_task_definition(
+        family=name, networkMode="bridge", requiresCompatibilities=["EC2"], cpu="128", memory="64",
+        containerDefinitions=[{"name": "a", "image": "busybox", "essential": True, "memory": 64}],
+    )["taskDefinition"]["taskDefinitionArn"]
+    service = ecs.create_service(cluster=name, serviceName=name, taskDefinition=td, desiredCount=0,
+                                 launchType="EC2")["service"]
+    try:
+        yield name, service
+    finally:
+        ecs.delete_service(cluster=name, service=name, force=True)
+        ecs.deregister_task_definition(taskDefinition=td)
+        ecs.delete_cluster(cluster=name)
+
+
+def test_ecs_list_service_deployments_lists_the_primary_deployment(ecs, deployment_service):
+    name, service = deployment_service
+    briefs = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"]
+    assert len(briefs) == 1
+    brief = briefs[0]
+    assert brief["serviceArn"] == service["serviceArn"]
+    assert brief["clusterArn"] == service["clusterArn"]
+    assert brief["serviceDeploymentArn"].split(":", 5)[5].startswith(f"service-deployment/{name}/{name}/")
+    # The provider matches the PRIMARY deployment's id inside targetServiceRevisionArn.
+    deployment_id = service["deployments"][0]["id"]
+    assert deployment_id.startswith("ecs-svc/")
+    assert brief["targetServiceRevisionArn"].endswith(
+        f":service-revision/{name}/{name}/{deployment_id.split('/', 1)[1]}")
+    assert brief["status"] == "SUCCESSFUL"
+    assert brief["createdAt"] and brief["startedAt"] and brief["finishedAt"]
+
+
+def test_ecs_list_service_deployments_by_arn(ecs, deployment_service):
+    name, service = deployment_service
+    by_arn = ecs.list_service_deployments(cluster=service["clusterArn"], service=service["serviceArn"])
+    assert len(by_arn["serviceDeployments"]) == 1
+
+
+def test_ecs_list_service_deployments_created_at_filter(ecs, deployment_service):
+    name, _ = deployment_service
+    created = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"][0]["createdAt"]
+
+    def listed(**created_at):
+        return len(ecs.list_service_deployments(
+            cluster=name, service=name, createdAt=created_at)["serviceDeployments"])
+
+    one_second = timedelta(seconds=1)
+    assert listed(after=created - one_second) == 1
+    assert listed(after=created + one_second) == 0
+    assert listed(before=created + one_second) == 1
+    assert listed(before=created - one_second) == 0
+    assert listed(after=created - one_second, before=created + one_second) == 1
+
+
+def test_ecs_list_service_deployments_status_filter(ecs, deployment_service):
+    name, _ = deployment_service
+
+    def listed(*status):
+        return len(ecs.list_service_deployments(
+            cluster=name, service=name, status=list(status))["serviceDeployments"])
+
+    assert listed("SUCCESSFUL") == 1
+    assert listed("SUCCESSFUL", "STOPPED") == 1
+    assert listed("IN_PROGRESS") == 0
+    assert listed("STOPPED") == 0
+
+
+def test_ecs_list_service_deployments_invalid_status(ecs, deployment_service):
+    name, _ = deployment_service
+    # The message is the one AWS returned for a bad value.
+    with pytest.raises(ClientError) as exc:
+        ecs.list_service_deployments(cluster=name, service=name, status=["BOGUS"])
+    assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+    assert exc.value.response["Error"]["Message"] == (
+        "1 validation error detected: Value '[BOGUS]' at 'statusFilter' failed to satisfy constraint: "
+        "Member must satisfy constraint: [Member must satisfy enum value set: [IN_PROGRESS, CREATED, "
+        "ROLLBACK_IN_PROGRESS, STOPPED, STOP_REQUESTED, ROLLBACK_REQUESTED, ROLLBACK_SUCCESSFUL, "
+        "PENDING, ROLLBACK_FAILED, SUCCESSFUL]]")
+
+
+def test_ecs_list_service_deployments_errors(ecs, deployment_service):
+    name, _ = deployment_service
+    for kwargs, code, message in (
+        ({"cluster": name, "service": "nope"}, "ServiceNotFoundException", "Service not found."),
+        ({"cluster": "nope-cluster", "service": name}, "ClusterNotFoundException", "Cluster not found."),
+        ({"service": name}, "ClusterNotFoundException", "Cluster not found."),  # no "default" cluster
+    ):
+        with pytest.raises(ClientError) as exc:
+            ecs.list_service_deployments(**kwargs)
+        assert exc.value.response["Error"]["Code"] == code
+        assert exc.value.response["Error"]["Message"] == message
+
+
+def test_ecs_describe_service_deployments(ecs, deployment_service):
+    name, service = deployment_service
+    brief = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"][0]
+    resp = ecs.describe_service_deployments(serviceDeploymentArns=[brief["serviceDeploymentArn"]])
+    assert resp["failures"] == []
+    [detail] = resp["serviceDeployments"]
+    assert detail["serviceDeploymentArn"] == brief["serviceDeploymentArn"]
+    assert detail["serviceArn"] == service["serviceArn"]
+    assert detail["clusterArn"] == service["clusterArn"]
+    assert detail["status"] == "SUCCESSFUL"
+    assert detail["createdAt"] and detail["startedAt"] and detail["finishedAt"] and detail["updatedAt"]
+    assert detail["targetServiceRevision"] == {
+        "arn": brief["targetServiceRevisionArn"],
+        "requestedTaskCount": 0, "runningTaskCount": 0, "pendingTaskCount": 0}
+    assert "sourceServiceRevisions" not in detail
+
+
+def test_ecs_describe_service_deployments_errors(ecs, deployment_service):
+    name, _ = deployment_service
+    arn = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"][0]["serviceDeploymentArn"]
+    unknown = arn.rsplit("/", 1)[0] + "/doesnotexist"
+    for arns, message in (
+        ([unknown], "The ServiceDeployment ARN is invalid."),
+        ([arn, unknown], "The ServiceDeployment ARN is invalid."),  # one unknown fails the whole call
+        (["not-an-arn"], "The Service ARN provided is invalid."),
+        ([], "The Service ARN provided is invalid."),
+    ):
+        with pytest.raises(ClientError) as exc:
+            ecs.describe_service_deployments(serviceDeploymentArns=arns)
+        assert exc.value.response["Error"]["Code"] == "InvalidParameterException"
+        assert exc.value.response["Error"]["Message"] == message
+
+
+def test_ecs_service_deployments_after_a_second_deployment(ecs, deployment_service):
+    name, service = deployment_service
+    first = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"][0]
+    ecs.update_service(cluster=name, service=name, forceNewDeployment=True)
+    briefs = ecs.list_service_deployments(cluster=name, service=name)["serviceDeployments"]
+    assert len(briefs) == 2
+    # Newest first; the replaced deployment stays listed and finished.
+    assert briefs[1] == first
+    newest = briefs[0]
+    assert newest["serviceDeploymentArn"] != first["serviceDeploymentArn"]
+    assert newest["targetServiceRevisionArn"] != first["targetServiceRevisionArn"]
+    details = ecs.describe_service_deployments(
+        serviceDeploymentArns=[b["serviceDeploymentArn"] for b in briefs])["serviceDeployments"]
+    assert [d["serviceDeploymentArn"] for d in details] == [b["serviceDeploymentArn"] for b in briefs]
+    assert details[0]["sourceServiceRevisions"][0]["arn"] == first["targetServiceRevisionArn"]
+    assert "sourceServiceRevisions" not in details[1]
+
+
+# ── ECR pull-through cache: ECS fills the cache, then runs from it ─────
+
+_PTC_IMAGE = "000000000000.dkr.ecr.us-east-1.amazonaws.com/dockerhub/permitio/pdp-v2:0.9.9"
+
+
+class _PtcDaemon:
+    """A container daemon: records every call; ``run`` fails with *fail* when given."""
+
+    def __init__(self, fail=None):
+        self.calls, self.fail = [], fail
+        self.images, self.containers = self, self
+
+    def pull(self, ref, **kwargs):
+        self.calls.append(("pull", ref, kwargs))
+
+    def run(self, image, **kwargs):
+        self.calls.append(("run", image, kwargs.get("platform")))
+        if self.fail:
+            raise self.fail
+        return SimpleNamespace(id="c")
+
+
+def test_ptc_fill_runs_before_the_image_is_used(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ecs_service.ecr, "fill_pull_through",
+                        lambda image, principal=None, docker_client=None: seen.append((image, principal, docker_client)))
+    daemon = _PtcDaemon()
+    cdef = {"name": "c", "image": _PTC_IMAGE}
+    ecs_service._fill_pull_through(cdef, {"executionRoleArn": "arn:aws:iam::000000000000:role/exec"}, daemon)
+    assert seen == [(_PTC_IMAGE, "arn:aws:iam::000000000000:role/exec", daemon)]
+    assert cdef == {"name": "c", "image": _PTC_IMAGE}
+
+
+@pytest.mark.parametrize("kind, error", [
+    ("secret", "_SecretResolutionError"), ("unavailable", "_ImagePullError"), ("repository", "_ImagePullError")])
+def test_ptc_fill_miss_fails_the_task_launch(monkeypatch, kind, error):
+    def miss(image, principal=None, docker_client=None):
+        raise ecs_service.ecr.PullThroughMiss(kind, "Unable to reach the upstream registry.")
+    monkeypatch.setattr(ecs_service.ecr, "fill_pull_through", miss)
+    with pytest.raises(getattr(ecs_service, error)):
+        ecs_service._fill_pull_through({"name": "c", "image": _PTC_IMAGE}, {}, _PtcDaemon())
+
+
+def test_pinned_platform_pull_failure_says_the_pull_failed(caplog):
+    from docker.errors import ImageNotFound
+    cdef = {"name": "c", "image": "quay.io/permitio/pdp-v2:0.9.9"}
+    daemon = _PtcDaemon(fail=ImageNotFound("pull access denied for permitio/pdp-v2"))
+    with pytest.raises(ImageNotFound):
+        ecs_service._run_docker_container(daemon, cdef, {"platform": "linux/arm64"})
+    assert "pulling quay.io/permitio/pdp-v2:0.9.9 for linux/arm64 failed" in caplog.text
+    assert "this host cannot run it" not in caplog.text
+
+
+@pytest.mark.data_plane
+def test_ecs_container_runs_the_task_definitions_entry_point(ecs):
+    """entryPoint replaces the image's entry point and the command becomes its arguments."""
+    cluster = f"entrypoint-{_uuid_mod.uuid4().hex[:8]}"
+    family = f"{cluster}-td"
+    ecs.create_cluster(clusterName=cluster)
+    ecs.register_task_definition(family=family, containerDefinitions=[{
+        "name": "app", "image": "alpine:latest", "essential": True,
+        "entryPoint": ["/bin/sh", "-c"], "command": ["echo started\nexit 3\n"]}])
+    task_arn = ecs.run_task(cluster=cluster, taskDefinition=family)["tasks"][0]["taskArn"]
+
+    def task():
+        return ecs.describe_tasks(cluster=cluster, tasks=[task_arn])["tasks"][0]
+
+    try:
+        _wait_until(lambda: task()["lastStatus"] == "STOPPED", timeout=30)
+        assert task()["stopCode"] == "EssentialContainerExited"
+        assert task()["containers"][0]["exitCode"] == 3
+    finally:
+        import docker
+        for container in docker.from_env().containers.list(
+                all=True, filters={"label": f"com.amazonaws.ecs.task-arn={task_arn}"}):
+            container.remove(force=True)
+        ecs.deregister_task_definition(taskDefinition=f"{family}:1")
+        ecs.delete_cluster(cluster=cluster)
+
+
+# ---- Gateways, gateway routes and Express gateway services ----
+_endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566").rstrip("/")
+_NO_GATEWAY = "You are not authorized to perform this operation on the specified gateway, or it does not exist."
+
+
+def _code(exc):
+    return exc.value.response["Error"]["Code"], exc.value.response["Error"]["Message"]
+
+
+def _get(host, path="/"):
+    url = urlparse(_endpoint)
+    conn = http.client.HTTPConnection(url.hostname, url.port or 4566, timeout=10)
+    conn.request("GET", path, headers={"Host": host})
+    resp = conn.getresponse()
+    return resp.status, resp.read()
+
+
+@pytest.fixture
+def subnets(ec2):
+    vpc = ec2.create_vpc(CidrBlock="10.84.0.0/16")["Vpc"]["VpcId"]
+    zones = [z["ZoneName"] for z in ec2.describe_availability_zones()["AvailabilityZones"]][:2]
+    return [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.84.{i}.0/24", AvailabilityZone=z)["Subnet"]["SubnetId"]
+            for i, z in enumerate(zones)]
+
+
+def _rule_for_host(elbv2, host):
+    for lb in elbv2.describe_load_balancers()["LoadBalancers"]:
+        for listener in elbv2.describe_listeners(LoadBalancerArn=lb["LoadBalancerArn"])["Listeners"]:
+            for rule in elbv2.describe_rules(ListenerArn=listener["ListenerArn"])["Rules"]:
+                if any(host in c.get("Values", []) for c in rule["Conditions"]):
+                    return lb, rule
+    return None
+
+
+def _shared(subnets, **extra):
+    return {"hostSharedAlb": {"networkConfiguration": {"subnets": subnets}, **extra}}
+
+
+def _create(ecs, subnets, name=None, **kw):
+    name = name or f"gw{uuid.uuid4().hex[:8]}"
+    return ecs.create_gateway(name=name, infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                              configuration=_shared(subnets), **kw)
+
+
+def test_gateway_lifecycle(ecs, subnets):
+    one = ecs.create_gateway(name="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                             configuration=_shared(subnets), tags=[{"key": "team", "value": "x"}], clientToken="tok-1")
+    assert one["status"] == "ACTIVE" and ":gateway/gwone/" in one["gatewayArn"]
+    again = ecs.create_gateway(name="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                               configuration=_shared(subnets), clientToken="tok-1")
+    assert again["gatewayArn"] == one["gatewayArn"]
+    with pytest.raises(ClientError) as e:
+        ecs.create_gateway(name="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                           configuration=_shared(subnets), clientToken="tok-2")
+    assert _code(e) == ("InvalidParameterException",
+                        "The provided clientToken is not idempotent with a previous request. "
+                        f"A gateway with name gwone already exists. Resource: {one['gatewayArn']}")
+
+    gw = ecs.describe_gateway(gateway="gwone")["gateway"]
+    alb = gw["configuration"]["hostSharedAlb"]
+    assert gw["deletionProtection"] is True and gw["accessType"] == "PUBLIC" and gw["propagateTags"] == "GATEWAY"
+    assert alb["networkConfiguration"] == {"subnets": subnets, "ipAddressType": "ipv4"}
+    assert (alb["scheme"], alb["port"], alb["protocol"], alb["maxAlbCount"], alb["currentAlbCount"], alb["httpDesync"]) == \
+        ("internet-facing", 443, "HTTPS", 10, 0, "defensive")
+    assert gw["tags"] == [{"key": "team", "value": "x"}]
+    assert ecs.list_tags_for_resource(resourceArn=one["gatewayArn"])["tags"] == [{"key": "team", "value": "x"}]
+    assert ecs.describe_gateway(gateway=one["gatewayArn"])["gateway"]["name"] == "gwone"
+
+    upd = ecs.update_gateway(gateway="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                             propagateTags="NONE", configuration={"hostSharedAlb": {"httpDesync": "strictest"}})
+    assert upd["status"] == "UPDATE_IN_PROGRESS"
+    gw = ecs.describe_gateway(gateway="gwone")["gateway"]
+    assert gw["status"] == "UPDATE_COMPLETE" and gw["propagateTags"] == "NONE"
+    assert gw["configuration"]["hostSharedAlb"]["httpDesync"] == "strictest"
+    ecs.update_gateway(gateway="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                       configuration={"hostSharedAlb": {"networkConfiguration": {"inboundSecurityGroup": "sg-1"}}})
+    gw = ecs.describe_gateway(gateway="gwone")["gateway"]
+    assert gw["configuration"]["hostSharedAlb"]["httpDesync"] == "defensive" and gw["propagateTags"] == "GATEWAY"
+    assert gw["configuration"]["hostSharedAlb"]["networkConfiguration"]["inboundSecurityGroup"] == "sg-1"
+
+    with pytest.raises(ClientError) as e:
+        ecs.delete_gateway(gateway="gwone")
+    assert _code(e) == ("ClientException", "Gateway has deletion protection enabled. Disable it before deleting.")
+    ecs.update_gateway(gateway="gwone", infrastructureRoleArn="arn:aws:iam::000000000000:role/infra",
+                       deletionProtection=False, configuration={"hostSharedAlb": {"maxAlbCount": 3}})
+    assert ecs.delete_gateway(gateway=one["gatewayArn"])["status"] == "DELETED"
+    with pytest.raises(ClientError) as e:
+        ecs.describe_gateway(gateway=one["gatewayArn"])
+    assert _code(e) == ("ClientException", "No gateway found with name gwone for account 000000000000")
+    with pytest.raises(ClientError) as e:
+        ecs.delete_gateway(gateway=one["gatewayArn"])
+    assert _code(e) == ("GatewayNotFoundException", f"Gateway not found: {one['gatewayArn']}")
+    with pytest.raises(ClientError) as e:
+        ecs.describe_gateway(gateway="gwone")
+    assert _code(e) == ("AccessDeniedException", _NO_GATEWAY)
+    assert ecs.list_gateways(names=["gwone"])["gateways"] == []
+
+
+def test_gateway_validation(ecs, ec2, subnets):
+    role = "arn:aws:iam::000000000000:role/infra"
+    zone = ec2.describe_subnets(SubnetIds=subnets[:1])["Subnets"][0]["AvailabilityZone"]
+    cases = [
+        ({"name": "gwv", "configuration": {}}, ("InvalidParameterException",
+         "configuration.hostSharedAlb is required; HOST_SHARED_ALB is the only supported configuration type")),
+        ({"name": "bad name!", "configuration": _shared(subnets)}, ("InvalidParameterException",
+         "gatewayName must start with a letter and contain only alphanumeric characters, hyphens, and underscores")),
+        ({"name": "g" * 256, "configuration": _shared(subnets)}, ("InvalidParameterException",
+         "gatewayName must not exceed 255 characters")),
+        ({"name": "gwv", "configuration": _shared(subnets, protocol="HTTP", port=443)}, ("InvalidParameterException",
+         "Only HTTPS on port 443 is currently supported, got protocol 'HTTP', port 443")),
+        ({"name": "gwv", "configuration": _shared(subnets, protocol="HTTPS", port=80)}, ("InvalidParameterException",
+         "Only HTTPS on port 443 is currently supported, got protocol 'HTTPS', port 80")),
+        ({"name": "gwv", "configuration": _shared(subnets[:1])}, ("InvalidParameterException",
+         "At least two subnets in two different Availability Zones must be specified, but the provided subnets are in only one: "
+         f"'{zone}'")),
+        ({"name": "gwv", "configuration": _shared(subnets), "tags": [{"key": f"k{i}", "value": "v"} for i in range(51)]},
+         ("InvalidParameterException", "Number of tags must be less than or equal to 49, but 51 were provided")),
+    ]
+    raw = make_client("ecs", {"parameter_validation": False})
+    for kwargs, expected in cases:
+        with pytest.raises(ClientError) as e:
+            raw.create_gateway(infrastructureRoleArn=role, **kwargs)
+        assert _code(e) == expected, kwargs
+
+    gw = _create(ecs, subnets)["gatewayArn"]
+    for kwargs, expected in [
+        ({}, ("InvalidParameterException", "infrastructureRoleArn is required and cannot be blank")),
+        ({"infrastructureRoleArn": role}, ("InvalidParameterException", "configuration is required")),
+        ({"infrastructureRoleArn": role, "configuration": {"hostSharedAlb": {"maxAlbCount": 0}}},
+         ("InvalidParameterException", "maxAlbCount must be at least 1, got 0")),
+        ({"infrastructureRoleArn": role, "configuration": {"hostSharedAlb": {"httpDesync": "nope"}}},
+         ("InvalidParameterException", "Invalid httpDesync 'nope'. Valid values are: [monitor, defensive, strictest]")),
+    ]:
+        with pytest.raises(ClientError) as e:
+            raw.update_gateway(gateway=gw, **kwargs)
+        assert _code(e) == expected, kwargs
+    with pytest.raises(ClientError) as e:
+        ecs.update_gateway(gateway="nope-gw", infrastructureRoleArn=role, configuration={"hostSharedAlb": {}})
+    assert _code(e) == ("AccessDeniedException", _NO_GATEWAY)
+
+    for kwargs, expected in [
+        ({"names": [f"n{i}" for i in range(11)]}, ("InvalidParameterException", "Names filter exceeds maximum length of 10")),
+        ({"maxResults": 101}, ("ClientException", "maxResults must be between 1 and 100")),
+        ({"status": ["NOPE"]}, ("ClientException", "Invalid status filter value: NOPE")),
+        ({"nextToken": "nope"}, ("ClientException", "Invalid nextToken")),
+    ]:
+        with pytest.raises(ClientError) as e:
+            ecs.list_gateways(**kwargs)
+        assert _code(e) == expected, kwargs
+    with pytest.raises(ClientError) as e:
+        ecs.describe_gateway_resources(gateway=gw, nextToken="nope")
+    assert _code(e) == ("InvalidParameterException", "Invalid nextToken")
+    with pytest.raises(ClientError) as e:
+        ecs.describe_gateway_route(gatewayRouteArn="nope")
+    assert _code(e) == ("InvalidParameterException", "The gateway route ARN is invalid")
+    with pytest.raises(ClientError) as e:
+        ecs.describe_gateway_route(gatewayRouteArn=gw.replace(":gateway/", ":gateway-route/") + "/00000000-0000-0000-0000-000000000000")
+    assert _code(e) == ("ResourceNotFoundException", "Gateway route not found.")
+
+    _create(ecs, subnets)
+    first = ecs.list_gateways(maxResults=1)
+    assert len(first["gateways"]) == 1 and first["nextToken"]
+    second = ecs.list_gateways(maxResults=1, nextToken=first["nextToken"])["gateways"]
+    assert second and second[0]["gatewayArn"] != first["gateways"][0]["gatewayArn"]
+
+
+def test_gateway_route_serves_traffic(ecs, ec2, elbv2, subnets):
+    cluster = f"gwc{uuid.uuid4().hex[:6]}"
+    cluster_arn = ecs.create_cluster(clusterName=cluster)["cluster"]["clusterArn"]
+    gw = _create(ecs, subnets, deletionProtection=False)["gatewayArn"]
+    ecs.register_task_definition(family=cluster, requiresCompatibilities=["FARGATE"], networkMode="awsvpc", cpu="256",
+                                 memory="512", containerDefinitions=[{"name": "web", "image": "nginx", "essential": True,
+                                 "portMappings": [{"name": "web", "containerPort": 80, "protocol": "tcp"}]}])
+    net = {"awsvpcConfiguration": {"subnets": subnets, "assignPublicIp": "ENABLED"}}
+
+    with pytest.raises(ClientError) as e:
+        ecs.create_service(cluster=cluster, serviceName="web", taskDefinition=cluster, desiredCount=0,
+                           networkConfiguration=net, gatewayConnectors=[{"portName": "web"}])
+    assert _code(e) == ("InvalidParameterException",
+                        f"gatewayConnectors were specified but no gateways are associated with cluster {cluster_arn}")
+    with pytest.raises(ClientError) as e:
+        ecs.associate_gateway_with_cluster(gateway=gw, cluster="nope-cluster")
+    assert _code(e) == ("ClusterNotFoundException", "Cluster not found.")
+    assoc = ecs.associate_gateway_with_cluster(gateway=gw, cluster=cluster)
+    assert assoc == {**assoc, "gatewayArn": gw, "clusterArn": cluster_arn, "status": "ACTIVE"}
+    assert ecs.associate_gateway_with_cluster(gateway=gw, cluster=cluster)["status"] == "ACTIVE"
+    assert len(ecs.list_gateway_cluster_associations(cluster=cluster)["gatewayClusterAssociations"]) == 1
+    assert ecs.list_gateway_cluster_associations(cluster="nope-cluster")["gatewayClusterAssociations"] == []
+
+    with pytest.raises(ClientError) as e:
+        ecs.create_service(cluster=cluster, serviceName="web", taskDefinition=cluster, desiredCount=0,
+                           networkConfiguration=net, gatewayConnectors=[{"portName": "nope"}])
+    assert _code(e) == ("InvalidParameterException", "portName 'nope' not found in task definition portMappings")
+    svc = ecs.create_service(cluster=cluster, serviceName="web", taskDefinition=cluster, desiredCount=0,
+                             networkConfiguration=net, gatewayConnectors=[{"portName": "web"}])["service"]
+    assert "gatewayConnectors" not in svc
+
+    routes = ecs.list_gateway_routes(gateway=gw)["gatewayRoutes"]
+    assert len(routes) == 1
+    route = routes[0]
+    assert route["serviceArn"] == svc["serviceArn"] and route["serviceContainerPortName"] == "web"
+    assert route["status"] == "ACTIVE" and route["clusterArn"] == cluster_arn
+    assert route["gatewayRouteArn"].startswith(gw.replace(":gateway/", ":gateway-route/") + "/")
+    assert ecs.list_gateway_routes(cluster=cluster, service="web", serviceContainerPortName="web")["gatewayRoutes"] == routes
+    detail = ecs.describe_gateway_route(gatewayRouteArn=route["gatewayRouteArn"])["gatewayRoute"]
+    host = urlparse(detail["serviceUrl"]).hostname
+    assert host.startswith("we-") and host.endswith(".ecs.us-east-1.on.aws")
+    resources = ecs.describe_gateway_resources(gateway=gw)["gatewayResources"]["resources"]["hostSharedAlb"]
+    assert resources[0]["gatewayRouteArns"] == [route["gatewayRouteArn"]]
+    assert ecs.describe_gateway(gateway=gw)["gateway"]["configuration"]["hostSharedAlb"]["currentAlbCount"] == 1
+
+    lb_arn = detail["resources"]["hostSharedAlb"][0]["loadBalancerArn"]
+    lb = elbv2.describe_load_balancers(LoadBalancerArns=[lb_arn])["LoadBalancers"][0]
+    assert lb["LoadBalancerName"].startswith("ecs-gateway-alb-") and len(lb["LoadBalancerName"]) == 32
+    tags = elbv2.describe_tags(ResourceArns=[lb_arn])["TagDescriptions"][0]["Tags"]
+    assert {"Key": "aws:ecs:gateway-arn", "Value": gw} in tags and {"Key": "AmazonECSManaged", "Value": "true"} in tags
+    rules = elbv2.describe_rules(ListenerArn=detail["resources"]["hostSharedAlb"][0]["listenerArn"])["Rules"]
+    rule = next(r for r in rules if r["RuleArn"] == detail["resources"]["hostSharedAlb"][0]["listenerRuleArn"])
+    assert rule["Priority"] == "44990" and rule["Conditions"][0]["Values"] == [host]
+    tg_arn = rule["Actions"][0]["TargetGroupArn"]
+
+    status, body = _get(host)
+    assert status == 503
+    status, body = _get(lb["DNSName"])
+    assert (status, body) == (404, b"Not Found")
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"from-task")
+
+        def log_message(self, *a):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        elbv2.register_targets(TargetGroupArn=tg_arn, Targets=[{"Id": "127.0.0.1", "Port": server.server_address[1]}])
+        assert _get(host) == (200, b"from-task")
+    finally:
+        server.shutdown()
+
+    with pytest.raises(ClientError) as e:
+        ecs.delete_gateway(gateway=gw)
+    assert _code(e) == ("ClientException", "Cannot delete gateway with active cluster associations. Disassociate all clusters first.")
+    assert ecs.disassociate_gateway_from_cluster(gateway=gw, cluster=cluster)["status"] == "DISASSOCIATING"
+    assert ecs.list_gateway_routes(gateway=gw)["gatewayRoutes"] == []
+    assert ecs.describe_gateway_resources(gateway=gw)["gatewayResources"]["resources"]["hostSharedAlb"] == []
+    assert ecs.disassociate_gateway_from_cluster(gateway=gw, cluster=cluster)["status"] == "INACTIVE"
+    with pytest.raises(ClientError):
+        elbv2.describe_load_balancers(LoadBalancerArns=[lb_arn])
+    assert ecs.delete_gateway(gateway=gw)["status"] == "DELETED"
+
+
+def test_express_gateway_service(ecs, elbv2, subnets):
+    cluster = f"exc{uuid.uuid4().hex[:6]}"
+    cluster_arn = ecs.create_cluster(clusterName=cluster)["cluster"]["clusterArn"]
+    arn = f"arn:aws:ecs:us-east-1:000000000000:service/{cluster}/ex"
+    role = "arn:aws:iam::000000000000:role/infra"
+    with pytest.raises(ClientError) as e:
+        make_client("ecs", {"parameter_validation": False}).create_express_gateway_service(
+            infrastructureRoleArn=role, primaryContainer={})
+    assert _code(e) == ("InvalidParameterException", "PrimaryContainer Image must be provided.")
+    with pytest.raises(ClientError) as e:
+        ecs.create_express_gateway_service(infrastructureRoleArn=role, serviceName="ex", cluster="nope-cluster",
+                                           primaryContainer={"image": "nginx"})
+    assert _code(e) == ("ClusterNotFoundException", "Cluster not found.")
+    with pytest.raises(ClientError) as e:
+        ecs.create_express_gateway_service(infrastructureRoleArn=role, serviceName="ex", cluster=cluster,
+                                           primaryContainer={"image": "nginx"}, cpu="3")
+    assert _code(e) == ("InvalidParameterException", "Invalid vCPU 0.0029296875")
+    with pytest.raises(ClientError) as e:
+        ecs.describe_express_gateway_service(serviceArn="nope")
+    assert _code(e) == ("InvalidParameterException", "ServiceArn is not valid: ARNs must start with 'arn:': nope")
+    with pytest.raises(ClientError) as e:
+        ecs.describe_express_gateway_service(serviceArn=arn)
+    assert _code(e) == ("ResourceNotFoundException", "Service not found")
+    with pytest.raises(ClientError) as e:
+        ecs.update_express_gateway_service(serviceArn=arn, cpu="512")
+    assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
+    with pytest.raises(ClientError) as e:
+        ecs.delete_express_gateway_service(serviceArn=arn)
+    assert _code(e) == ("ServiceNotFoundException", "Service not found")
+
+    created = ecs.create_express_gateway_service(
+        infrastructureRoleArn=role, executionRoleArn="arn:aws:iam::000000000000:role/exec", serviceName="ex",
+        cluster=cluster, primaryContainer={"image": "nginx", "containerPort": 80, "environment": [{"name": "A", "value": "1"}]},
+        networkConfiguration={"subnets": subnets}, scalingTarget={"minTaskCount": 1, "maxTaskCount": 2,
+        "autoScalingMetric": "AVERAGE_CPU", "autoScalingTargetValue": 60}, tags=[{"key": "k", "value": "v"}])["service"]
+    assert created["serviceArn"] == arn and created["cluster"] == cluster_arn and created["status"] == {"statusCode": "ACTIVE"}
+    cfg = created["activeConfigurations"][0]
+    assert (cfg["cpu"], cfg["memory"], cfg["cpuArchitecture"], cfg["healthCheckPath"]) == ("256", "512", "X86_64", "/")
+    assert "taskDefinitionArn" not in cfg and created["tags"] == [{"key": "k", "value": "v"}]
+    assert cfg["primaryContainer"]["awsLogsConfiguration"]["logGroup"].startswith(f"/aws/ecs/{cluster}/ex-")
+    endpoint = cfg["ingressPaths"][0]["endpoint"]
+    assert cfg["ingressPaths"][0]["accessType"] == "PUBLIC" and endpoint.startswith("https://ex-")
+    with pytest.raises(ClientError) as e:
+        ecs.create_express_gateway_service(infrastructureRoleArn=role, serviceName="ex", cluster=cluster,
+                                           primaryContainer={"image": "nginx"})
+    assert _code(e) == ("InvalidParameterException", "Creation of service was not idempotent.")
+
+    described = ecs.describe_express_gateway_service(serviceArn=arn, include=["TAGS"])["service"]
+    assert described["activeConfigurations"][0]["taskDefinitionArn"].endswith(f"task-definition/{cluster}-ex:1")
+    assert described["tags"] == [{"key": "k", "value": "v"}]
+    assert "tags" not in ecs.describe_express_gateway_service(serviceArn=arn)["service"]
+    assert ecs.describe_services(cluster=cluster, services=[arn])["services"][0]["status"] == "ACTIVE"
+    lb, rule = _rule_for_host(elbv2, urlparse(endpoint).hostname)
+    assert lb["LoadBalancerName"].startswith("ecs-express-gateway-alb-") and rule["Priority"] == "44990"
+
+    updated = ecs.update_express_gateway_service(
+        serviceArn=arn, primaryContainer={"image": "nginx", "containerPort": 80, "environment": [{"name": "A", "value": "2"}]})["service"]
+    assert updated["targetConfiguration"]["primaryContainer"]["environment"] == [{"name": "A", "value": "2"}]
+    assert updated["targetConfiguration"]["primaryContainer"]["awsLogsConfiguration"] == cfg["primaryContainer"]["awsLogsConfiguration"]
+    described = ecs.describe_express_gateway_service(serviceArn=arn)["service"]
+    assert described["activeConfigurations"][0]["taskDefinitionArn"].endswith(f"task-definition/{cluster}-ex:2")
+
+    deleted = ecs.delete_express_gateway_service(serviceArn=arn)["service"]
+    assert deleted == {**deleted, "cluster": cluster, "status": {}, "activeConfigurations": [{"primaryContainer": {}}]}
+    assert ecs.describe_express_gateway_service(serviceArn=arn)["service"]["status"] == {"statusCode": "DRAINING"}
+    for call in (lambda: ecs.delete_express_gateway_service(serviceArn=arn),
+                 lambda: ecs.update_express_gateway_service(serviceArn=arn, cpu="512")):
+        with pytest.raises(ClientError) as e:
+            call()
+        assert _code(e) == ("InvalidParameterException", f"Resource not found: {arn}")
+    assert _rule_for_host(elbv2, urlparse(endpoint).hostname) is None
+    assert lb["LoadBalancerArn"] not in [l["LoadBalancerArn"] for l in elbv2.describe_load_balancers()["LoadBalancers"]]

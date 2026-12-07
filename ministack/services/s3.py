@@ -42,6 +42,7 @@ import re
 import shutil
 import string
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -400,6 +401,9 @@ _object_tags = AccountScopedDict()
 _object_acl = AccountScopedDict()  # (bucket, key, version_id) -> stored ACL XML string
 _object_annotations = AccountScopedDict()
 _object_versions = AccountScopedDict()  # (bucket, key) -> [{version_id, obj_record}, ...]
+# (bucket, key) -> {removed version id: id of the version just older than it, or None}, so a
+# ListObjectVersions VersionIdMarker that names a removed version still resumes below it.
+_removed_versions = AccountScopedDict()
 
 _bucket_object_lock = AccountScopedDict()
 _bucket_replication = AccountScopedDict()
@@ -1193,6 +1197,30 @@ def _bucket_owner_account(name: str) -> str | None:
     return None
 
 
+def _expected_owner_mismatch(method: str, bucket: str, key: str, headers: dict, query_params: dict):
+    """Bucket owner condition: ``x-amz-expected-bucket-owner`` (and, on a copy, ``x-amz-source-expected-bucket-owner``
+    for the source) must name the bucket's owner, else 403 AccessDenied. CreateBucket and ListBuckets ignore it."""
+    if not bucket or (method == "PUT" and not key and not set(query_params) - {"x-id"}):
+        return None
+    checks = [(headers.get("x-amz-expected-bucket-owner", ""), bucket)]
+    source = headers.get("x-amz-copy-source", "")
+    if source:
+        checks.append((headers.get("x-amz-source-expected-bucket-owner", ""),
+                       url_unquote(source.lstrip("/")).split("/", 1)[0]))
+    resource = f"/{bucket}/{key}" if key else f"/{bucket}"
+    for expected, name in checks:
+        if not expected:
+            continue
+        if not re.fullmatch(r"\d{12}", expected):
+            return _error("InvalidBucketOwnerAWSAccountID",
+                          f"The value of the expected bucket owner parameter must be an AWS Account ID... [{expected}]",
+                          400, resource)
+        owner = _bucket_owner_for_caller(name)
+        if owner is not None and owner != expected:
+            return _error("AccessDenied", "Access Denied", 403, resource)
+    return None
+
+
 def _bucket_owner_for_caller(name: str) -> str | None:
     """The account whose bucket *name* the current caller reads: its own, else the owner, or None."""
     caller = get_account_id()
@@ -1272,6 +1300,56 @@ def _write_kms_key(bucket_name: str, headers: dict) -> str | None:
     return _resolve_kms_write(headers, bucket_name)[0]
 
 
+def kms_checks(method: str, path: str, headers: dict, query_params: dict) -> list[tuple[str, str, str]]:
+    """``(kms action, key ARN, object ARN)`` an S3 request needs on a customer managed key: a write under SSE-KMS
+    ``kms:GenerateDataKey``, a read (and a copy's source) of an SSE-KMS object ``kms:Decrypt`` (S3 User Guide,
+    "Using server-side encryption with AWS KMS keys"). HeadObject is answered without a KMS check."""
+    from ministack.services.kms import is_customer_key
+
+    bucket_name, key = _parse_bucket_key(path, headers)
+    if not bucket_name or not key or method not in ("GET", "PUT", "POST"):
+        return []
+    checks = []
+    upload_id = _qp(query_params, "uploadId", "") or None
+    if method in ("PUT", "POST") and not {"tagging", "acl", "retention", "legal-hold", "annotation"} & set(query_params):
+        if method == "PUT" or "uploads" in query_params:
+            checks.append(("kms:GenerateDataKey", kms_key_for_condition(bucket_name, headers, upload_id), key))
+        source = headers.get("x-amz-copy-source", "")
+        if method == "PUT" and source:
+            src = url_unquote(source.lstrip("/"))
+            src_path, _, src_query = src.partition("?")
+            src_bucket, _, src_key = src_path.partition("/")
+            version = _parse_qs(src_query).get("versionId", [""])[0]
+            checks.append(("kms:Decrypt", _stored_kms_key(src_bucket, src_key, version), src_key, src_bucket))
+    elif method == "GET" and not {"tagging", "acl", "retention", "legal-hold", "attributes", "uploadId",
+                                  "annotation"} & set(query_params):
+        checks.append(("kms:Decrypt", _stored_kms_key(bucket_name, key, _qp(query_params, "versionId", "")), key))
+    out = []
+    for check in checks:
+        action, arn, obj_key = check[:3]
+        obj_bucket = check[3] if len(check) > 3 else bucket_name
+        if arn and is_customer_key(arn):
+            out.append((action, arn, f"arn:aws:s3:::{obj_bucket}/{obj_key}"))
+    return out
+
+
+def _stored_kms_key(bucket_name: str, key: str, version_id: str = "") -> str | None:
+    """The KMS key ARN an object (or one version of it) is encrypted under, or None."""
+    owner = _bucket_owner_for_caller(bucket_name)
+    bucket = _buckets.get_scoped(owner, None, bucket_name) if owner else None
+    if not bucket:
+        return None
+    obj = None
+    if version_id and version_id != "null":
+        for v in _object_versions.get_scoped(owner, None, (bucket_name, key)) or []:
+            if v["version_id"] == version_id and not v.get("is_delete_marker"):
+                obj = _object_record_from_version(v)
+                break
+    else:
+        obj = bucket["objects"].get(key)
+    return _stored_sse_headers(obj or {}).get(_SSE_KMS_KEY_HEADER) or None
+
+
 def kms_key_for_condition(bucket_name: str, headers: dict, upload_id: str | None = None) -> str | None:
     """The key ARN of ``s3:x-amz-server-side-encryption-aws-kms-key-id`` for a PutObject, or None.
 
@@ -1318,6 +1396,17 @@ def _foreign_bucket_allows(owner_account: str, bucket_name: str, key: str,
     return _bucket_policy_allows(owner_account, bucket_name, key, method, query_params, caller, headers)
 
 
+def _foreign_caller(caller: str) -> tuple[str, str]:
+    """The caller's own principal for another account's bucket policy: the pinned user, role session or root."""
+    if not caller:
+        return "*", "Anonymous"
+    from ministack.core.iam_evaluator import caller_arn
+    arn = caller_arn()
+    if arn.split(":")[4:5] != [caller] or arn.endswith(":root"):
+        return f"arn:aws:iam::{caller}:root", "Root"
+    return arn, "AssumedRole" if ":assumed-role/" in arn else "FederatedUser" if ":federated-user/" in arn else "User"
+
+
 def _bucket_policy_allows(owner_account: str, bucket_name: str, key: str, method: str, query_params: dict,
                           caller: str, headers: dict | None = None, extra_context: dict | None = None) -> bool:
     """Whether the owner's bucket policy allows the caller's account (anonymous when *caller* is empty);
@@ -1333,9 +1422,10 @@ def _bucket_policy_allows(owner_account: str, bucket_name: str, key: str, method
         resource = f"arn:aws:s3:::{bucket_name}"
         with request_scope(owner_account, get_region()):
             service_context = s3_service_context(action, query_params, path, headers or {})
+        principal_arn, principal_type = _foreign_caller(caller)
         ctx = EvalContext(
-            principal_arn=f"arn:aws:iam::{caller}:root" if caller else "*",
-            principal_type="Root" if caller else "Anonymous",
+            principal_arn=principal_arn,
+            principal_type=principal_type,
             principal_account=caller or "",
             action=action,
             resource_arn=f"{resource}/{key}" if key else resource,
@@ -1585,9 +1675,24 @@ def _apply_bucket_scope(method: str, bucket: str, key: str, headers: dict,
         set_request_account_id(owner)
         return None
     if not _foreign_bucket_allows(owner, bucket, key, method, query_params, access_key and caller, headers):
-        return _error("AccessDenied", "Access Denied", 403, f"/{bucket}/{key}" if key else f"/{bucket}")
+        return _error("AccessDenied", _foreign_denial_message(bucket, key, method, query_params,
+                                                              access_key and caller), 403,
+                      f"/{bucket}/{key}" if key else f"/{bucket}")
     set_request_account_id(owner)
     return None
+
+
+def _foreign_denial_message(bucket, key, method, query_params, caller):
+    """A user or role session refused by another account's bucket policy is named, with the object (AWS capture)."""
+    principal_arn, principal_type = _foreign_caller(caller)
+    if principal_type not in ("User", "AssumedRole"):
+        return "Access Denied"
+    from ministack.core.iam_actions import _s3_action
+    path = f"/{bucket}/{key}" if key else f"/{bucket}"
+    action = f"s3:{_s3_action(method, path, query_params) or ('GetObject' if method in ('GET', 'HEAD') else 'PutObject')}"
+    resource = f"arn:aws:s3:::{bucket}/{key}" if key else f"arn:aws:s3:::{bucket}"
+    return (f'User: {principal_arn} is not authorized to perform: {action} on resource: "{resource}" '
+            f"because no resource-based policy allows the {action} action")
 
 
 def _copy_source_denied(headers: dict, caller: str, anonymous: bool, internal: bool):
@@ -1839,6 +1944,8 @@ def _parse_range(range_header: str, total: int):
         suffix = int(e)
         if suffix == 0:
             return None
+        if total == 0:
+            return ()
         start = max(0, total - suffix)
         return start, total - 1
     start = int(s)
@@ -2438,11 +2545,21 @@ def _resolve_part_checksums(body: bytes, headers: dict, upload: dict):
 
     Returns ``(checksums_dict, error_response_or_None)``.
     """
+    algorithm = upload.get("checksum_algorithm")
+    if algorithm:
+        named = [alg.upper() for alg in _S3_CHECKSUM_HEADERS if headers.get(f"x-amz-checksum-{alg}")]
+        sdk = (headers.get("x-amz-sdk-checksum-algorithm") or "").upper().replace("_", "")
+        actual = next((alg for alg in named + ([sdk] if sdk else []) if alg != algorithm), None)
+        if actual is None and not named and not sdk and upload.get("checksum_type") != "FULL_OBJECT":
+            actual = "null"
+        if actual:
+            return {}, _error("InvalidRequest", f"Checksum Type mismatch occurred, expected checksum Type: "
+                                                f"{algorithm.lower()}, actual checksum Type: {actual.lower()}", 400)
+
     checksums, err = _resolve_object_checksums(body, headers)
     if err:
         return {}, err
 
-    algorithm = upload.get("checksum_algorithm")
     if algorithm and algorithm not in checksums:
         computed = _compute_s3_checksum(algorithm, body)
         if computed is not None:
@@ -2562,6 +2679,18 @@ def _presign_time_error(amz_date: str, expires: str, path: str) -> tuple | None:
     return None
 
 
+def _expired_error(amz_date: str, expires: str) -> tuple:
+    """403 AccessDenied "Request has expired" with the expiry and server time; AWS's has no Resource (capture 2026-11-18)."""
+    signed = _dt.datetime.strptime(amz_date, "%Y%m%dT%H%M%SZ").replace(tzinfo=_dt.timezone.utc)
+    root = Element("Error")
+    for tag, text in (("Code", "AccessDenied"), ("Message", "Request has expired"), ("X-Amz-Expires", str(int(expires))),
+                      ("Expires", (signed + _dt.timedelta(seconds=int(expires))).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                      ("ServerTime", _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+                      ("RequestId", new_uuid())):
+        SubElement(root, tag).text = text
+    return 403, {"Content-Type": "application/xml"}, _xml_body(root)
+
+
 def _verify_presigned_sigv4(method, path, headers, query_params):
     """Verify a SigV4 presigned S3 URL. Returns an error tuple for a bad
     signature, or None when the request is not a SigV4 presigned URL (header-
@@ -2609,7 +2738,7 @@ def _verify_presigned_sigv4(method, path, headers, query_params):
     if expires:
         try:
             if presigned_request_is_expired(amz_date, expires):
-                return _error("AccessDenied", "Request has expired", 403, path)
+                return _expired_error(amz_date, expires)
         except (ValueError, TypeError):
             pass
 
@@ -2848,6 +2977,8 @@ async def handle_request(
     if denied is None and enforce_bucket_region:
         # After the scope is pinned, so the owner's record names the home region.
         denied = _check_bucket_region(method, bucket, key, headers, query_params, home=access_point_region)
+    if denied is None and not internal:
+        denied = _expected_owner_mismatch(method, bucket, key, headers, query_params)
     if denied is not None:
         _request_caller.reset(caller_token)
         status, resp_headers, resp_body = denied
@@ -3283,6 +3414,7 @@ def _create_bucket(name: str, body: bytes, headers: dict = None, endpoint_region
         # here created a spurious empty folder at DATA_DIR/<bucket> (#824).
         os.makedirs(os.path.join(DATA_DIR, get_account_id(), name), exist_ok=True)
     logger.info("S3 bucket created: %s%s", name, f" (region={region})" if region else "")
+    _refresh_lambda_bucket_hosts()
     return 200, {"Location": f"/{name}"}, b""
 
 
@@ -3293,6 +3425,15 @@ def _bucket_has_versions(name: str) -> bool:
     markers still holds every one of those versions, and AWS refuses to
     delete it until they are removed by version id."""
     return any(bn == name and versions for (bn, _), versions in _object_versions.items())
+
+
+def _refresh_lambda_bucket_hosts():
+    lambda_svc = sys.modules.get("ministack.services.lambda_svc")
+    if lambda_svc is not None:
+        try:
+            lambda_svc.refresh_s3_bucket_hosts()
+        except Exception as exc:
+            logger.debug("Lambda bucket hosts refresh failed: %s", exc)
 
 
 def _delete_bucket(name: str):
@@ -3326,6 +3467,8 @@ def _delete_bucket(name: str):
     _bucket_replication.pop(name, None)
     for k in [k for k in _object_tags if k[0] == name]:
         del _object_tags[k]
+    for k in [k for k in _removed_versions if k[0] == name]:
+        del _removed_versions[k]
     for k in [k for k in _object_annotations if k[0] == name]:
         del _object_annotations[k]
     for k in [k for k in _object_acl if k[0] == name]:
@@ -3485,6 +3628,10 @@ def _put_bucket_versioning(name: str, body: bytes):
     if (status_el is not None and status_el.text not in ("Enabled", "Suspended")) or (
             mfa_el is not None and mfa_el.text not in ("Enabled", "Disabled")):
         return _error("MalformedXML", _MALFORMED_XML, 400)
+    if status_el is not None and status_el.text == "Suspended" and _bucket_object_lock.get(name):
+        return _object_error(
+            "InvalidBucketState",
+            "An Object Lock configuration is present on this bucket, so the versioning state cannot be changed.", 409)
     if status_el is not None:
         _bucket_versioning[name] = status_el.text
     return 200, {}, b""
@@ -3523,8 +3670,40 @@ def _put_bucket_encryption(name: str, body: bytes):
         return _error("MalformedXML", _MALFORMED_XML, 400)
     if any(el.tag.rsplit("}", 1)[-1] == "SSEAlgorithm" and el.text not in _SSE_ALGORITHMS for el in root.iter()):
         return _error("MalformedXML", _MALFORMED_XML, 400)
+    if not _encryption_config_well_formed(root):
+        return _error("MalformedXML", _MALFORMED_XML, 400)
     _bucket_encryption[name] = body.decode("utf-8", errors="replace")
     return 200, {}, b""
+
+
+# Children each element of a ServerSideEncryptionConfiguration may hold (botocore s3 model).
+_ENCRYPTION_CONFIG_CHILDREN = {
+    "Rule": {"ApplyServerSideEncryptionByDefault", "BucketKeyEnabled", "BlockedEncryptionTypes"},
+    "ApplyServerSideEncryptionByDefault": {"SSEAlgorithm", "KMSMasterKeyID"},
+    "BlockedEncryptionTypes": {"EncryptionType"},
+}
+
+
+def _encryption_config_well_formed(root) -> bool:
+    """Exactly one Rule, no element outside the schema, and an SSEAlgorithm in every
+    ApplyServerSideEncryptionByDefault. S3 refuses anything else as MalformedXML."""
+    def local(el):
+        return el.tag.rsplit("}", 1)[-1]
+
+    rules = list(root)
+    if local(root) != "ServerSideEncryptionConfiguration" or len(rules) != 1 or local(rules[0]) != "Rule":
+        return False
+    stack = [rules[0]]
+    while stack:
+        el = stack.pop()
+        allowed = _ENCRYPTION_CONFIG_CHILDREN.get(local(el), set())
+        children = [local(c) for c in el]
+        if any(c not in allowed for c in children):
+            return False
+        if local(el) == "ApplyServerSideEncryptionByDefault" and "SSEAlgorithm" not in children:
+            return False
+        stack.extend(c for c in el if local(c) in _ENCRYPTION_CONFIG_CHILDREN)
+    return True
 
 
 def _delete_bucket_encryption(name: str):
@@ -4321,6 +4500,20 @@ def _list_object_versions(bucket_name: str, query_params: dict):
     key_marker = _qp(query_params, "key-marker", "")
     version_id_marker = _qp(query_params, "version-id-marker", "")
     max_keys = int(_qp(query_params, "max-keys", "1000"))
+    if version_id_marker and not key_marker:
+        return _error("InvalidArgument", "A version-id marker cannot be specified without a key marker.", 400)
+    # Where the listing resumes within key-marker: after the marker when it is still there, or
+    # from the first surviving version older than it when it was removed (None: nothing older).
+    resume_at, resume_inclusive = version_id_marker, False
+    if version_id_marker and version_id_marker != "null":
+        live = {v["version_id"] for v in _object_versions.get((bucket_name, key_marker)) or []}
+        removed = _removed_versions.get((bucket_name, key_marker)) or {}
+        if version_id_marker not in live and version_id_marker not in removed:
+            return _error("InvalidArgument", "Invalid version id specified", 400)
+        seen = set()
+        while resume_at is not None and resume_at not in live and resume_at not in seen:
+            seen.add(resume_at)
+            resume_at, resume_inclusive = removed.get(resume_at), True
 
     root = Element("ListVersionsResult", xmlns=S3_NS)
     SubElement(root, "Name").text = bucket_name
@@ -4418,11 +4611,15 @@ def _list_object_versions(bucket_name: str, query_params: dict):
             # supplied version-id-marker (versions are stored oldest-first, so
             # newest-first iteration matches the S3 listing order).
             skipping = bool(version_id_marker and k == key_marker)
+            if skipping and resume_at is None:
+                continue
             for v in reversed(versions):
                 if skipping:
-                    if v["version_id"] == version_id_marker:
-                        skipping = False
-                    continue
+                    if v["version_id"] != resume_at:
+                        continue
+                    skipping = False
+                    if not resume_inclusive:
+                        continue
                 if count >= max_keys:
                     is_truncated = True
                     break
@@ -5828,6 +6025,7 @@ def _get_object(bucket_name: str, key: str, headers: dict, query_params: dict = 
                 },
                 _xml_body(_range_error_xml(bucket_name, key)),
             )
+    if range_header and rng:
         start, end = rng
         slice_body = body[start : end + 1]
         resp_headers["Content-Length"] = str(len(slice_body))
@@ -5843,6 +6041,10 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     """Emit the ObjectParts (ListParts) block. Multipart-completed objects carry
     retained `parts`; single-PUT objects have no parts and list an empty page."""
     op = SubElement(root, "ObjectParts")
+    parts = record.get("parts") or []
+    if parts and record.get("checksum_type") == "FULL_OBJECT":
+        SubElement(op, "PartsCount").text = str(len(parts))
+        return
     try:
         max_parts = int(headers.get("x-amz-max-parts", 1000))
     except (TypeError, ValueError):
@@ -5854,7 +6056,6 @@ def _append_object_parts(root: Element, record: dict, headers: dict) -> None:
     SubElement(op, "PartNumberMarker").text = str(marker)
     SubElement(op, "MaxParts").text = str(max_parts)
 
-    parts = record.get("parts") or []
     after = [p for p in parts if p["PartNumber"] > marker]
     page = after[:max_parts] if max_parts >= 0 else after
     truncated = len(after) > len(page)
@@ -5926,7 +6127,7 @@ def _get_object_attributes(bucket_name: str, key: str, headers: dict, query_para
         for alg, val in checksums.items():
             SubElement(cks, f"Checksum{alg}").text = val
         if checksums:
-            SubElement(cks, "ChecksumType").text = "COMPOSITE" if record.get("parts") else "FULL_OBJECT"
+            SubElement(cks, "ChecksumType").text = record.get("checksum_type") or "FULL_OBJECT"
     if "ObjectParts" in requested:
         _append_object_parts(root, record, headers)
     if "StorageClass" in requested:
@@ -6028,7 +6229,8 @@ def _cloudfront_origin_allows(owner: str, bucket_name: str, key: str, source_arn
         action="s3:GetObject",
         resource_arn=f"arn:aws:s3:::{bucket_name}/{key}",
         region=get_region(),
-        service_context={"aws:sourcearn": source_arn} if source_arn else {},
+        service_context=({"aws:sourcearn": source_arn, "aws:sourceaccount": source_arn.split(":")[4]}
+                         if source_arn else {}),
     )
     service = None if oai_id else "cloudfront.amazonaws.com"
     return evaluate_resource_policy(policy, ctx, service=service).decision == "Allow"
@@ -6443,6 +6645,7 @@ def _delete_object_version(bucket: dict, bucket_name: str, key: str, version_id:
         return False, False
 
     removed = versions.pop(idx)
+    _removed_versions.setdefault(vkey, {})[version_id] = versions[idx - 1]["version_id"] if idx else None
     _delete_version_file(bucket_name, key, version_id)
     was_delete_marker = bool(removed.get("is_delete_marker"))
     # Per-version tags and ACLs travel with the version being removed.
@@ -6484,6 +6687,10 @@ def _delete_object(bucket_name: str, key: str, headers: dict | None = None, quer
     bucket = _ensure_bucket(bucket_name)
     if bucket is None:
         return _no_such_bucket(bucket_name)
+    if headers.get("x-amz-bypass-governance-retention", "").lower() == "true" and not _bucket_object_lock.get(bucket_name):
+        return _object_error(
+            "InvalidArgument", "x-amz-bypass-governance-retention is only applicable to Object Lock enabled buckets.", 400,
+            ArgumentName="x-amz-bypass-governance-retention")
 
     # x-amz-if-match-size and x-amz-if-match-last-modified-time are directory-
     # bucket features that general-purpose buckets refuse outright. Measured
@@ -6510,6 +6717,11 @@ def _delete_object(bucket_name: str, key: str, headers: dict | None = None, quer
     # absent key is not an already-completed delete either: the request is
     # conditional, and there is nothing for the condition to hold against.
     if_match = (headers.get("if-match") or "").strip()
+    # A condition together with a VersionId is not supported on a general-purpose bucket:
+    # S3 answers 501 naming the header and deletes nothing.
+    if if_match and _qp(query_params, "versionId", ""):
+        return _object_error("NotImplemented", "A header you provided implies functionality that is not implemented",
+                             501, Header="If-Match")
     if if_match:
         _cur = bucket["objects"].get(key)
         if _cur is None:
@@ -6667,6 +6879,20 @@ def _check_copy_source_preconditions(headers: dict, src_obj: dict):
     return None
 
 
+def _check_copy_dest_preconditions(headers: dict, dest_key: str, dest_obj: dict | None):
+    """CopyObject takes `If-Match: <etag>` and `If-None-Match: *` on the destination; the other two forms are 501."""
+    if_match = headers.get("if-match", "").strip()
+    if_none_match = headers.get("if-none-match", "").strip()
+    for header, refused in (("If-Match", if_match == "*"), ("If-None-Match", if_none_match not in ("", "*"))):
+        if refused:
+            return _object_error(
+                "NotImplemented", "A header you provided implies functionality that is not implemented", 501,
+                Header=header, additionalMessage=f"We don't accept the provided value of {header} header for this API")
+    if if_match and dest_obj is None:
+        return _object_error("NoSuchKey", "The specified key does not exist.", 404, Key=dest_key)
+    return _check_put_preconditions(headers, dest_obj)
+
+
 def _copy_object(bucket_name: str, dest_key: str, headers: dict):
     # Split the raw header at "?" before percent-decoding: a key legitimately
     # containing "?versionId" arrives encoded (%3FversionId) and must stay
@@ -6774,6 +7000,9 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
     copy_src_vid = src_version_id or src_obj.get("version_id")
 
     precond_err = _check_copy_source_preconditions(headers, src_obj)
+    if precond_err is not None:
+        return precond_err
+    precond_err = _check_copy_dest_preconditions(headers, dest_key, dest_bucket["objects"].get(dest_key))
     if precond_err is not None:
         return precond_err
 
@@ -6884,10 +7113,8 @@ def _copy_object(bucket_name: str, dest_key: str, headers: dict):
     )
 
     dest_version_id = dest_obj.get("version_id")
-    src_lock_key = (src_bucket_name, src_key, src_obj.get("version_id"))
-    for store in (_object_retention, _object_legal_hold):
-        if src_lock_key in store and _bucket_object_lock.get(bucket_name):
-            store[(bucket_name, dest_key, dest_version_id)] = copy.deepcopy(store[src_lock_key])
+    # The copy's lock comes from the request or the destination's default retention, never from the source.
+    _apply_object_lock_from_headers(bucket_name, dest_key, headers, dest_version_id)
     if pending_dest_annotations:
         _object_annotations[(bucket_name, dest_key, dest_version_id)] = pending_dest_annotations
         if dest_obj.get("_replica"):
@@ -8685,6 +8912,16 @@ def _delete_objects(bucket_name: str, body: bytes, headers: dict = None):
 
         etag_el = _find_xml_tag(obj_el, "ETag")
         cond_etag = etag_el.text if (etag_el is not None and etag_el.text) else ""
+        if cond_etag and version_id:
+            errors.append(
+                {
+                    "key": k,
+                    "version_id": version_id,
+                    "code": "NotImplemented",
+                    "msg": "A header you provided implies functionality that is not implemented",
+                }
+            )
+            continue
         if cond_etag:
             _cur = bucket["objects"].get(k)
             if _cur is None:
@@ -8785,6 +9022,12 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     lock_err = _object_lock_header_error(bucket_name, headers)
     if lock_err:
         return lock_err
+    canned_acl = headers.get("x-amz-acl")
+    if canned_acl and canned_acl not in _CANNED_OBJECT_ACLS:
+        return _error("InvalidArgument", f"Invalid x-amz-acl value: {canned_acl}", 400)
+    grant_acl, err = _grant_headers_acl(headers, _bucket_owner_enforced(bucket))
+    if err:
+        return err
     if _bucket_owner_enforced(bucket) and (err := _acls_disabled_error(headers)):
         return err
     refused = _public_acl_refused(bucket_name, headers)
@@ -8802,6 +9045,20 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     checksum_algorithm, csum_err = _resolve_multipart_checksum_algorithm(headers)
     if csum_err:
         return csum_err
+    checksum_type = (headers.get("x-amz-checksum-type") or "").upper() or None
+    if checksum_type and not checksum_algorithm:
+        return _error("InvalidRequest",
+                      "The x-amz-checksum-type header can only be used with the x-amz-checksum-algorithm header.", 400)
+    if checksum_type == "FULL_OBJECT" and checksum_algorithm not in (None, "CRC32", "CRC32C", "CRC64NVME"):
+        return _error("InvalidRequest", f"The FULL_OBJECT checksum type cannot be used with the "
+                                        f"{checksum_algorithm.lower()} checksum algorithm.", 400)
+    if checksum_algorithm == "CRC64NVME":
+        if checksum_type == "COMPOSITE":
+            return _error("InvalidRequest",
+                          "The COMPOSITE checksum type cannot be used with the crc64nvme checksum algorithm.", 400)
+        checksum_type = "FULL_OBJECT"
+    elif checksum_algorithm:
+        checksum_type = checksum_type or "COMPOSITE"
 
     # x-amz-tagging is validated here, as PutObject does, and stored on the
     # upload until CompleteMultipartUpload cuts the object's version.
@@ -8835,7 +9092,11 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
         "kms_key": sse_headers.get(_SSE_KMS_KEY_HEADER),
         "storage_class": storage_class,
         "checksum_algorithm": checksum_algorithm,
+        "checksum_type": checksum_type if checksum_algorithm else None,
         "tags": tags,
+        "lock_headers": {h: headers[h] for h in _OBJECT_LOCK_HEADERS if headers.get(h)},
+        "canned_acl": canned_acl,
+        "grant_acl": grant_acl,
         "created": now_iso(),
     }
 
@@ -8848,7 +9109,7 @@ def _create_multipart_upload(bucket_name: str, key: str, headers: dict):
     csum_headers = {}
     if checksum_algorithm:
         csum_headers["x-amz-checksum-algorithm"] = checksum_algorithm
-        csum_headers["x-amz-checksum-type"] = "COMPOSITE"
+        csum_headers["x-amz-checksum-type"] = checksum_type
     return (200, {"Content-Type": "application/xml", **sse_headers, **csum_headers}, _xml_body(root))
 
 
@@ -8914,6 +9175,8 @@ def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, heade
     part_number = int(_qp(query_params, "partNumber", "1"))
 
     if upload_id not in _multipart_uploads:
+        return _no_such_upload(upload_id)
+    if _multipart_uploads[upload_id]["bucket"] != bucket_name or _multipart_uploads[upload_id]["key"] != dest_key:
         return _no_such_upload(upload_id)
 
     sse_part_err = _check_sse_c_part(headers, _multipart_uploads[upload_id])
@@ -9022,6 +9285,9 @@ def _upload_part_copy(bucket_name: str, dest_key: str, query_params: dict, heade
     return 200, resp_headers, _xml_body(root)
 
 
+_MIN_PART_SIZE = 5 * 1024 * 1024
+
+
 def _complete_multipart_upload(
     bucket_name: str, key: str, body: bytes, query_params: dict, headers: dict | None = None
 ):
@@ -9128,6 +9394,11 @@ def _complete_multipart_upload(
                     "The following part numbers are invalid: " + str(pn),
                     400,
                 )
+        if len(stored["body"]) < _MIN_PART_SIZE and pn != ordered_parts[-1][0]:
+            # Every part but the last listed is at least 5 MiB; the upload stays open (AWS capture).
+            return _object_error("EntityTooSmall", "Your proposed upload is smaller than the minimum allowed size", 400,
+                                 ProposedSize=str(len(stored["body"])), MinSizeAllowed=str(_MIN_PART_SIZE),
+                                 PartNumber=str(pn), ETag=stored["etag"].strip('"'))
         if checksum_algorithm:
             part_digests.append(stored_checksums.get(checksum_algorithm))
         md5_digests += hashlib.md5(stored["body"]).digest()
@@ -9154,13 +9425,17 @@ def _complete_multipart_upload(
                 f"/{bucket_name}/{key}",
             )
 
-    composite = _composite_checksum(checksum_algorithm, part_digests)
+    full_object = upload.get("checksum_type") == "FULL_OBJECT"
+    if full_object:
+        composite = _compute_s3_checksum(checksum_algorithm, b"".join(combined_parts))
+    else:
+        composite = _composite_checksum(checksum_algorithm, part_digests)
     if checksum_algorithm:
         requested = (headers or {}).get(f"x-amz-checksum-{checksum_algorithm.lower()}")
         if requested and requested != composite:
             return _error(
                 "BadDigest",
-                f"The {checksum_algorithm} you specified did not match the " f"calculated checksum.",
+                f"The {checksum_algorithm.lower()} you specified did not match the calculated checksum.",
                 400,
                 f"/{bucket_name}/{key}",
             )
@@ -9181,7 +9456,7 @@ def _complete_multipart_upload(
         "storage_class": upload.get("storage_class") or "STANDARD",
         "parts": part_records,
         "checksums": {checksum_algorithm: composite} if composite else {},
-        "checksum_type": "COMPOSITE" if composite else None,
+        "checksum_type": ("FULL_OBJECT" if full_object else "COMPOSITE") if composite else None,
     }
     prior_obj = bucket["objects"].get(key)
     bucket["objects"][key] = obj
@@ -9193,6 +9468,7 @@ def _complete_multipart_upload(
     tags = upload.get("tags")
     _maybe_replicate(bucket_name, key, obj, combined, tags)
     version_id = _record_object_version(bucket_name, key, prior_obj, obj, combined)
+    _apply_object_lock_from_headers(bucket_name, key, upload.get("lock_headers") or {}, obj.get("version_id"))
     if version_id:
         resp_headers["x-amz-version-id"] = version_id
     _fire_s3_event_async(
@@ -9214,6 +9490,14 @@ def _complete_multipart_upload(
                 _persist_version_state(dest_name, key, _buckets[dest_name])
     else:
         _object_tags.pop((bucket_name, key, obj.get("version_id")), None)
+    if upload.get("canned_acl"):
+        _object_acl[(bucket_name, key, obj.get("version_id"))] = _canned_acl_policy_xml(
+            upload["canned_acl"], _canonical_owner_id()
+        )
+    elif upload.get("grant_acl"):
+        _object_acl[(bucket_name, key, obj.get("version_id"))] = upload["grant_acl"]
+    else:
+        _object_acl.pop((bucket_name, key, obj.get("version_id")), None)
 
     # Persist only after the versioning block: the .meta.json sidecar must
     # carry the version_id assigned above (#1058), and the tags.
@@ -9236,7 +9520,7 @@ def _complete_multipart_upload(
     SubElement(root, "ETag").text = final_etag
     if composite:
         SubElement(root, f"Checksum{checksum_algorithm}").text = composite
-        SubElement(root, "ChecksumType").text = "COMPOSITE"
+        SubElement(root, "ChecksumType").text = obj["checksum_type"]
     response = (200, resp_headers, _xml_body(root))
     # Retain the response so an idempotent retry (same upload id) replays it
     # rather than 404ing; the versioning block above is NOT re-run on replay,
@@ -9289,18 +9573,36 @@ def _list_multipart_uploads(bucket_name: str, query_params: dict):
             continue
         if prefix and not upload["key"].startswith(prefix):
             continue
+        # Without an upload-id-marker the key-marker itself is excluded; with one, only
+        # the key-marker's uploads after that id are kept.
         if key_marker and upload["key"] < key_marker:
             continue
-        if key_marker and upload["key"] == key_marker and upload_id_marker and uid <= upload_id_marker:
+        if key_marker and upload["key"] == key_marker and (not upload_id_marker or uid <= upload_id_marker):
             continue
         uploads.append((uid, upload))
 
-    uploads.sort(key=lambda x: (x[1]["key"], x[0]))
+    # A delimiter after the prefix folds the key into a CommonPrefixes entry. Each prefix
+    # counts once against max-uploads, in key order with the uploads.
+    entries = []
+    folded = set()
+    for uid, upload in sorted(uploads, key=lambda x: (x[1]["key"], x[0])):
+        cut = upload["key"].find(delimiter, len(prefix)) if delimiter else -1
+        if cut == -1:
+            entries.append((upload["key"], uid, upload))
+            continue
+        group = upload["key"][: cut + len(delimiter)]
+        if group not in folded:
+            folded.add(group)
+            entries.append((group, None, None))
+    entries.sort(key=lambda e: e[0])
 
-    is_truncated = len(uploads) > max_uploads
+    is_truncated = len(entries) > max_uploads
     SubElement(root, "IsTruncated").text = "true" if is_truncated else "false"
 
-    for uid, upload in uploads[:max_uploads]:
+    page = entries[:max_uploads]
+    for key, uid, upload in page:
+        if upload is None:
+            continue
         u = SubElement(root, "Upload")
         SubElement(u, "Key").text = upload["key"]
         SubElement(u, "UploadId").text = uid
@@ -9312,11 +9614,15 @@ def _list_multipart_uploads(bucket_name: str, query_params: dict):
         SubElement(owner, "DisplayName").text = "ministack"
         SubElement(u, "StorageClass").text = upload.get("storage_class") or "STANDARD"
         SubElement(u, "Initiated").text = upload["created"]
+    for key, uid, upload in page:
+        if upload is None:
+            SubElement(SubElement(root, "CommonPrefixes"), "Prefix").text = key
 
-    if is_truncated and uploads:
-        last = uploads[max_uploads - 1]
-        SubElement(root, "NextKeyMarker").text = last[1]["key"]
-        SubElement(root, "NextUploadIdMarker").text = last[0]
+    if is_truncated:
+        # The markers name the page's last upload; a common prefix never advances them.
+        last = next((e for e in reversed(page) if e[2] is not None), None)
+        SubElement(root, "NextKeyMarker").text = last[0] if last else ""
+        SubElement(root, "NextUploadIdMarker").text = last[1] if last else ""
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 
@@ -9363,11 +9669,15 @@ def _list_parts(bucket_name: str, key: str, query_params: dict):
         SubElement(p, "LastModified").text = part.get("last_modified", now_iso())
         SubElement(p, "ETag").text = part["etag"]
         SubElement(p, "Size").text = str(part["size"])
-        for alg, value in (part.get("checksums") or {}).items():
-            SubElement(p, f"Checksum{alg}").text = value
+        if upload.get("checksum_algorithm"):
+            for alg, value in (part.get("checksums") or {}).items():
+                SubElement(p, f"Checksum{alg}").text = value
 
-    if is_truncated and sorted_parts:
-        SubElement(root, "NextPartNumberMarker").text = str(sorted_parts[max_parts - 1])
+    page = sorted_parts[:max_parts]
+    SubElement(root, "NextPartNumberMarker").text = str(page[-1] if page else 0)
+    if upload.get("checksum_algorithm"):
+        SubElement(root, "ChecksumAlgorithm").text = upload["checksum_algorithm"]
+        SubElement(root, "ChecksumType").text = upload.get("checksum_type") or "COMPOSITE"
 
     return 200, {"Content-Type": "application/xml"}, _xml_body(root)
 
@@ -9833,7 +10143,8 @@ def _persisted_key_files(bucket_path, sidecars):
         for fname in filenames:
             if fname.endswith(".meta.json") == sidecars and not fname.endswith(".tmp"):
                 path = os.path.join(dirpath, fname)
-                key = os.path.relpath(path[: -len(".meta.json")] if sidecars else path, bucket_path)
+                # The key's "/" are directory separators on disk; Windows hands them back as "\\".
+                key = os.path.relpath(path[: -len(".meta.json")] if sidecars else path, bucket_path).replace(os.sep, "/")
                 yield path, key
     encoded_dir = os.path.join(bucket_path, _ENCODED_KEYS_DIR)
     for fname in sorted(os.listdir(encoded_dir)) if os.path.isdir(encoded_dir) else []:
@@ -10097,16 +10408,27 @@ def _mrap_describe(token_arn: str) -> tuple:
 
 
 def _mrap_list(query_params: dict) -> tuple:
-    records = sorted(_mraps.values(), key=lambda r: (r["CreatedAt"], r["Name"]))
-    start = int(_qp(query_params, "nextToken", "0") or "0")
+    # The token names the last access point returned, not a position, so a create or delete between pages skips
+    # nothing.
+    records = sorted(_mraps.values(), key=lambda r: (str(r["CreatedAt"]), r["Name"]))
+    token = _qp(query_params, "nextToken", "")
+    if token:
+        try:
+            after = tuple(json.loads(base64.urlsafe_b64decode(token.encode())))
+        except (ValueError, TypeError):
+            after = None
+        if after is not None:
+            records = [r for r in records if (str(r["CreatedAt"]), r["Name"]) > after]
     max_results = int(_qp(query_params, "maxResults", "1000") or "1000")
-    page = records[start:start + max_results]
+    page = records[:max_results]
     out = Element("ListMultiRegionAccessPointsResult", xmlns=S3CONTROL_NS)
     aps = SubElement(out, "AccessPoints")
     for record in page:
         _mrap_report_xml(aps, record)
-    if start + max_results < len(records):
-        SubElement(out, "NextToken").text = str(start + max_results)
+    if page and len(records) > max_results:
+        last = page[-1]
+        SubElement(out, "NextToken").text = base64.urlsafe_b64encode(
+            json.dumps([str(last["CreatedAt"]), last["Name"]]).encode()).decode()
     return _s3control_response(out)
 
 
@@ -10746,7 +11068,7 @@ def reset():
     global _bucket_versioning, _bucket_encryption, _bucket_lifecycle, _bucket_cors
     global _bucket_acl, _bucket_websites, _bucket_logging_config
     global _bucket_accelerate_config, _bucket_request_payment_config
-    global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations
+    global _object_tags, _multipart_uploads, _object_versions, _object_acl, _object_annotations, _removed_versions
     global _bucket_object_lock, _bucket_replication, _object_retention, _object_legal_hold
     for d in (
         _buckets,
@@ -10772,6 +11094,7 @@ def reset():
         _object_retention,
         _object_legal_hold,
         _object_versions,
+        _removed_versions,
         _mraps,
         _mrap_operations,
         _access_points,

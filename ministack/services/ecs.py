@@ -3,7 +3,7 @@
 """
 ECS (Elastic Container Service) Emulator.
 REST JSON API — X-Amz-Target header routing with path-based fallback.
-Supports 47 operations:
+Supports 62 operations:
   Clusters:     CreateCluster, DeleteCluster, DescribeClusters, ListClusters,
                 UpdateCluster, UpdateClusterSettings, PutClusterCapacityProviders
   Task Defs:    RegisterTaskDefinition, DeregisterTaskDefinition, DescribeTaskDefinition,
@@ -21,18 +21,27 @@ Supports 47 operations:
   Deployments:  DescribeServiceDeployments, ListServiceDeployments, DescribeServiceRevisions
   Agent:        SubmitTaskStateChange, SubmitContainerStateChange,
                 SubmitAttachmentStateChanges, DiscoverPollEndpoint
+  Gateways:     CreateGateway, DescribeGateway, UpdateGateway, DeleteGateway, ListGateways,
+                DescribeGatewayResources, AssociateGatewayWithCluster,
+                DisassociateGatewayFromCluster, ListGatewayClusterAssociations,
+                ListGatewayRoutes, DescribeGatewayRoute
+  Express:      CreateExpressGatewayService, DescribeExpressGatewayService,
+                UpdateExpressGatewayService, DeleteExpressGatewayService
 
 Container execution: if Docker socket is available, RunTask actually runs containers.
 """
 
+import base64
 import copy
 import json
 import logging
 import math
 import os
+import re
 import secrets
 import threading
 import time
+import uuid
 from collections import Counter
 
 from ministack.core import container_reaper
@@ -169,6 +178,7 @@ def get_state():
         "account_settings": copy.deepcopy(_account_settings),
         "capacity_providers": copy.deepcopy(_capacity_providers),
         "attributes": copy.deepcopy(_attributes),
+        "gateway": _gateway_state(),
     }
     # Save tasks but strip Docker container IDs.
     # Iterate _data directly to capture ALL accounts and regions.
@@ -252,6 +262,7 @@ def _restore_state(data):
     _account_settings.update(data.get("account_settings", {}))
     _capacity_providers.update(data.get("capacity_providers", {}))
     _attributes.update(data.get("attributes", {}))
+    _gateway_load_state(data.get("gateway"))
     tasks_data = data.get("tasks", {})
     if isinstance(tasks_data, AccountRegionScopedDict):
         for scoped_key, task in tasks_data._data.items():
@@ -349,6 +360,10 @@ def _iso():
     return now_iso()
 
 
+def _arn(resource):
+    return f"arn:aws:ecs:{get_region()}:{get_account_id()}:{resource}"
+
+
 # ---------------------------------------------------------------------------
 # Request routing
 # ---------------------------------------------------------------------------
@@ -357,6 +372,7 @@ _ECS_TIMESTAMP_FIELDS = {
     "createdAt", "startedAt", "stoppedAt", "stoppingAt", "registeredAt",
     "deregisteredAt", "updatedAt", "lastModified", "runningAt",
     "connectivityAt", "pullStartedAt", "pullStoppedAt", "executionStoppedAt",
+    "finishedAt",
 }
 
 
@@ -512,7 +528,7 @@ def _create_cluster(data):
 def _put_cluster(data):
     """Store a cluster built from CreateCluster fields, replacing one of the same name."""
     name = data.get("clusterName", "default")
-    arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:cluster/{name}"
+    arn = _arn(f"cluster/{name}")
     cluster = {
         "clusterArn": arn,
         "clusterName": name,
@@ -562,7 +578,7 @@ def _describe_clusters(data):
             _recount_cluster(n)
             result.append(_cluster_view(_clusters[n], include))
         else:
-            arn = ref if ref.startswith("arn:") else f"arn:aws:ecs:{get_region()}:{get_account_id()}:cluster/{ref}"
+            arn = ref if ref.startswith("arn:") else _arn(f"cluster/{ref}")
             failures.append({"arn": arn, "reason": "MISSING"})
     return json_response({"clusters": result, "failures": failures})
 
@@ -661,7 +677,7 @@ def _register_task_definition(data):
 
     rev = _next_task_def_revision(family)
     td_key = f"{family}:{rev}"
-    arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:task-definition/{td_key}"
+    arn = _arn(f"task-definition/{td_key}")
 
     compat = data.get("requiresCompatibilities", ["EC2"])
     network_mode = data.get("networkMode", "awsvpc" if "FARGATE" in compat else "bridge")
@@ -881,7 +897,7 @@ def _sync_service_targets(cluster_name, svc):
     under resource_lock. There is no Docker call or re-entrant dispatch inside the
     lock, per the rule in ministack.core.concurrency.
     """
-    lbs = svc.get("loadBalancers") or []
+    lbs = (svc.get("loadBalancers") or []) + (svc.get("_gateway_lbs") or [])
     if not lbs:
         return
     try:
@@ -965,6 +981,7 @@ def _refresh_service_state(cluster_name, group):
         # draining its old tasks.  Collapse old deployments here as well as in
         # the completion path so the final response cannot retain a drained
         # ACTIVE deployment merely because that nested refresh won the race.
+        _sync_service_deployments(svc)
         svc["deployments"] = [
             dep for dep in svc.get("deployments", [])
             if dep.get("status") == "PRIMARY"
@@ -1069,6 +1086,7 @@ def _complete_service_deployment(cluster_name, svc_key, expected_deployment_id=N
         # a FAILED deployment, however: callers need its failure diagnostics.
         svc = _services.get(svc_key)
         if svc:
+            _sync_service_deployments(svc)
             svc["deployments"] = [
                 dep for dep in svc.get("deployments", [])
                 if dep.get("status") == "PRIMARY"
@@ -1418,8 +1436,13 @@ def _create_service(data):
             f"Unable to find task definition: {td_ref}", 400)
     td_arn = _task_defs[td_key]["taskDefinitionArn"] if td_key in _task_defs else td_ref
 
+    err = validate_connectors(_clusters[cluster_name]["clusterArn"], _task_defs.get(td_key),
+                                          data.get("gatewayConnectors"))
+    if err:
+        return err
+
     desired = data.get("desiredCount", 1)
-    arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:service/{cluster_name}/{name}"
+    arn = _arn(f"service/{cluster_name}/{name}")
     now = _iso()
     launch_type, strategy, err = _launch_choice(data, _clusters[cluster_name])
     if err:
@@ -1472,7 +1495,12 @@ def _create_service(data):
     for field in _DEPLOYMENT_CONFIG_FIELDS:
         if data.get(field) is not None:
             svc[f"_{field}"] = data[field]
+    if data.get("gatewayConnectors"):
+        svc["_gateway_connectors"] = data["gatewayConnectors"]
     _services[svc_key] = svc
+    _sync_service_deployments(svc)
+    if data.get("gatewayConnectors"):
+        sync_service_routes(cluster_name, svc)
 
     if svc["tags"]:
         _tags[arn] = list(svc["tags"])
@@ -1528,6 +1556,8 @@ def _delete_service(data):
     # Re-creating with the same name is allowed because _create_service only
     # conflicts on status=ACTIVE.
     svc["status"] = "INACTIVE"
+    if svc.get("_gateway_connectors"):
+        sync_service_routes(cluster_name, svc)
 
     # A deleted service leaves nothing registered behind it.
     _sync_service_targets(cluster_name, svc)
@@ -1561,7 +1591,7 @@ def _describe_services(data):
             result.append(_sanitize(s))
         else:
             arn = ref if ref.startswith("arn:") else \
-                f"arn:aws:ecs:{get_region()}:{get_account_id()}:service/{cluster_name}/{ref}"
+                _arn(f"service/{cluster_name}/{ref}")
             failures.append({"arn": arn, "reason": "MISSING"})
     return json_response({"services": result, "failures": failures})
 
@@ -1594,6 +1624,12 @@ def _update_service(data):
                 f"Unable to find task definition: {new_td}", 400)
         td_arn = _task_defs[td_key]["taskDefinitionArn"] if td_key in _task_defs else new_td
 
+    if data.get("gatewayConnectors"):
+        err = validate_connectors(
+            svc["clusterArn"], _task_defs.get(_resolve_td_key(td_arn) or ""), data["gatewayConnectors"])
+        if err:
+            return err
+
     is_rolling = (svc.get("deploymentController") or {}).get("type", "ECS") == "ECS"
     config_changed = False
     for field in _DEPLOYMENT_CONFIG_FIELDS:
@@ -1621,6 +1657,7 @@ def _update_service(data):
         new_dep["rolloutState"] = "IN_PROGRESS"
         new_dep["rolloutStateReason"] = ""
         svc["deployments"].insert(0, new_dep)
+        _sync_service_deployments(svc)
         svc["taskDefinition"] = td_arn
         changed = True
 
@@ -1658,6 +1695,10 @@ def _update_service(data):
             "createdAt": _iso(),
             "message": f"(service {svc['serviceName']}) has begun draining connections on 1 tasks.",
         })
+
+    if "gatewayConnectors" in data:
+        svc["_gateway_connectors"] = data["gatewayConnectors"] or []
+        sync_service_routes(cluster_name, svc)
 
     _reconcile_service_tasks(cluster_name, svc_key)
     return json_response({"service": _sanitize(svc)})
@@ -1703,7 +1744,7 @@ def _build_task_containers(td, container_overrides):
         env.update(env_override)
 
         containers.append({
-            "containerArn": f"arn:aws:ecs:{get_region()}:{get_account_id()}:container/{new_uuid()}",
+            "containerArn": _arn(f"container/{new_uuid()}"),
             "taskArn": "",
             "name": cdef["name"],
             "image": cdef.get("image", ""),
@@ -1849,6 +1890,10 @@ def _build_run_kwargs(cdef, td, env, port_bindings, ecs_network,
         command=cdef.get("command"),
         privileged=bool(cdef.get("privileged") or cdef.get("Privileged")),
     )
+    if cdef.get("entryPoint"):
+        kwargs["entrypoint"] = cdef["entryPoint"]
+    if cdef.get("user"):
+        kwargs["user"] = cdef["user"]
     if binds:
         kwargs["volumes"] = binds
     if cap_add:
@@ -2019,6 +2064,18 @@ def _resolve_container_secrets(cdef):
                     f"{value_from} for environment variable {name}")
         resolved[name] = str(value)
     return resolved
+
+
+def _fill_pull_through(cdef, td, docker_client):
+    """Fill this MiniStack's ECR pull-through cache for *cdef*'s image, so it runs from that ECR."""
+    try:
+        ecr.fill_pull_through(cdef.get("image"),
+                              (td or {}).get("executionRoleArn") or f"arn:aws:iam::{get_account_id()}:root",
+                              docker_client)
+    except ecr.PullThroughMiss as miss:
+        if miss.kind == "secret":
+            raise _SecretResolutionError(str(miss)) from miss
+        raise _ImagePullError(f"{cdef.get('image')}: {miss}") from miss
 
 
 def _resolve_repository_credentials(cdef):
@@ -2327,6 +2384,10 @@ def _prepare_service_images(task, td, docker_client):
         name = cdef["name"]
         if cdef.get("versionConsistency", "enabled") == "disabled" or name in digests:
             continue
+        try:
+            _fill_pull_through(cdef, td, docker_client)
+        except _ImagePullError:
+            pass  # the run step reports it
         image = cdef["image"]
         digest = image.split("@", 1)[1] if "@" in image else None
         held = not digest and ecr._held_image(image) is not None
@@ -2372,6 +2433,15 @@ def _prepare_service_images(task, td, docker_client):
 
 class _ImagePullError(Exception):
     """An image pull failed and the launch type has no usable cache."""
+
+
+def _is_pull_failure(exc):
+    """Whether a container start failed fetching the image rather than running it."""
+    from docker.errors import ImageNotFound
+    text = str(exc).lower()
+    return isinstance(exc, (_ImagePullError, ImageNotFound)) or any(
+        marker in text for marker in ("pull access denied", "no basic auth credentials", "manifest unknown",
+                                      "unauthorized", "repository does not exist"))
 
 
 def _load_held_image(docker_client, image, platform, principal_arn=None):
@@ -2438,12 +2508,16 @@ def _run_docker_container(
             pinned = run_kwargs.pop("platform", None)
             if not pinned:
                 raise
-            logger.warning(
-                "ECS: task definition declares %s but this host cannot "
-                "run it (%s); running %s on the host architecture "
-                "instead. Install a binfmt/qemu handler for real "
-                "cross-architecture execution.",
-                pinned, exc, cdef.get("image"))
+            if _is_pull_failure(exc):
+                logger.warning("ECS: pulling %s for %s failed (%s); trying the host architecture",
+                               cdef.get("image"), pinned, exc)
+            else:
+                logger.warning(
+                    "ECS: task definition declares %s but this host cannot "
+                    "run it (%s); running %s on the host architecture "
+                    "instead. Install a binfmt/qemu handler for real "
+                    "cross-architecture execution.",
+                    pinned, exc, cdef.get("image"))
             container = run()
 
         pinned = run_kwargs.get("platform")
@@ -2533,6 +2607,7 @@ def _start_task_worker(task, td, container_overrides, docker_client):
         env.update(_resolve_container_secrets(cdef))
         env.update(env_override)
 
+        _fill_pull_through(cdef, td, docker_client)
         effective_cdef = dict(cdef)
         digest = deployment.get("_image_digests", {}).get(cdef["name"]) if deployment else None
         if deployment and "@" in cdef["image"]:
@@ -2844,7 +2919,7 @@ def _describe_tasks(data):
             result.append(t)
         else:
             arn = ref if ref.startswith("arn:") else \
-                f"arn:aws:ecs:{get_region()}:{get_account_id()}:task/{cluster_name}/{ref}"
+                _arn(f"task/{cluster_name}/{ref}")
             failures.append({"arn": arn, "reason": "MISSING"})
     return json_response({"tasks": result, "failures": failures})
 
@@ -2918,7 +2993,7 @@ def _list_tasks(data):
     cluster_name = _resolve_cluster_name(data.get("cluster", "default"))
     if cluster_name is None:
         return error_response_json("ClusterNotFoundException", "Cluster not found.", 400)
-    cluster_arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:cluster/{cluster_name}"
+    cluster_arn = _arn(f"cluster/{cluster_name}")
     status_filter = data.get("desiredStatus", "RUNNING")
     family = data.get("family", "")
     service_name = data.get("serviceName", "")
@@ -3087,7 +3162,7 @@ def _describe_capacity_providers(data):
     for p in defaults:
         if not names or p["name"] in resolved_names:
             cp = {
-                "capacityProviderArn": f"arn:aws:ecs:{get_region()}:{get_account_id()}:capacity-provider/{p['name']}",
+                "capacityProviderArn": _arn(f"capacity-provider/{p['name']}"),
                 "name": p["name"],
                 "status": p["status"],
                 "autoScalingGroupProvider": p["autoScalingGroupProvider"],
@@ -3115,7 +3190,7 @@ def _create_capacity_provider(data):
         return error_response_json("InvalidParameterException",
             f"Capacity provider {name} already exists.", 400)
 
-    arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:capacity-provider/{name}"
+    arn = _arn(f"capacity-provider/{name}")
     asg_provider = data.get("autoScalingGroupProvider", {})
 
     cp = {
@@ -3285,7 +3360,7 @@ def _resolve_task(ref, cluster_name="default"):
     task_id, arn_cluster_name = task_ref
     if arn_cluster_name is not None and arn_cluster_name != cluster_name:
         return None
-    cluster_arn = f"arn:aws:ecs:{get_region()}:{get_account_id()}:cluster/{cluster_name}"
+    cluster_arn = _arn(f"cluster/{cluster_name}")
     task = _tasks.get(ref)
     if task and task.get("clusterArn") == cluster_arn:
         return task
@@ -3515,15 +3590,168 @@ def _update_capacity_provider(data):
 
 
 # ---------------------------------------------------------------------------
-# ServiceDeployments (stubs)
+# ServiceDeployments
 # ---------------------------------------------------------------------------
 
-def _describe_service_deployments(data):
-    return json_response({"serviceDeployments": []})
+# Status values ListServiceDeployments accepts, in the order AWS lists them in its
+# validation message (real AWS capture, us-east-1).
+_SERVICE_DEPLOYMENT_STATUSES = (
+    "IN_PROGRESS", "CREATED", "ROLLBACK_IN_PROGRESS", "STOPPED", "STOP_REQUESTED",
+    "ROLLBACK_REQUESTED", "ROLLBACK_SUCCESSFUL", "PENDING", "ROLLBACK_FAILED",
+    "SUCCESSFUL",
+)
+
+
+def _revision_id(deployment_id):
+    return deployment_id.split("/", 1)[-1]
+
+
+def _sync_service_deployments(svc):
+    """Keep one service-deployment record per ECS deployment of a service.
+
+    A service deployment outlives the deployment entry in DescribeServices, which
+    is dropped once the old tasks drain, so the records are stored on the service
+    (``_serviceDeployments``, oldest first) and brought up to date whenever a
+    deployment is added or about to be dropped, and before they are read.
+    """
+    records = svc.setdefault("_serviceDeployments", [])
+    by_deployment = {rec["deploymentId"]: rec for rec in records}
+    service_arn = svc["serviceArn"]
+    # Oldest first, so each new record can name the revision it replaces.
+    for dep in reversed(svc.get("deployments", [])):
+        rec = by_deployment.get(dep["id"])
+        if rec is None:
+            rec = {
+                "deploymentId": dep["id"],
+                "serviceDeploymentArn": service_arn.replace(":service/", ":service-deployment/", 1)
+                + "/" + secrets.token_urlsafe(16)[:21],
+                "createdAt": dep["createdAt"],
+                "startedAt": dep["createdAt"],
+                "status": "IN_PROGRESS",
+                "sourceDeploymentId": records[-1]["deploymentId"] if records else None,
+            }
+            records.append(rec)
+            by_deployment[dep["id"]] = rec
+        rec["desiredCount"] = dep.get("desiredCount", 0)
+        rec["runningCount"] = dep.get("runningCount", 0)
+        rec["pendingCount"] = dep.get("pendingCount", 0)
+        if dep.get("rolloutState") == "COMPLETED" and rec["status"] != "SUCCESSFUL":
+            rec["status"] = "SUCCESSFUL"
+            rec["finishedAt"] = dep.get("updatedAt") or _iso()
+            rec["updatedAt"] = rec["finishedAt"]
+        elif rec["status"] == "IN_PROGRESS":
+            rec["updatedAt"] = dep.get("updatedAt") or rec["createdAt"]
+    return records
+
+
+def _revision_arn(svc, deployment_id):
+    return (svc["serviceArn"].replace(":service/", ":service-revision/", 1)
+            + "/" + _revision_id(deployment_id))
+
+
+def _service_deployment_brief(svc, rec):
+    brief = {
+        "serviceDeploymentArn": rec["serviceDeploymentArn"],
+        "serviceArn": svc["serviceArn"],
+        "clusterArn": svc["clusterArn"],
+        "createdAt": rec["createdAt"],
+        "startedAt": rec["startedAt"],
+        "finishedAt": rec.get("finishedAt"),
+        "status": rec["status"],
+        "targetServiceRevisionArn": _revision_arn(svc, rec["deploymentId"]),
+    }
+    return brief
+
+
+def _service_revision_summary(svc, deployment_id, rec):
+    return {
+        "arn": _revision_arn(svc, deployment_id),
+        "requestedTaskCount": rec["desiredCount"],
+        "runningTaskCount": rec["runningCount"],
+        "pendingTaskCount": rec["pendingCount"],
+    }
+
+
+def _service_deployment_detail(svc, rec, records):
+    detail = _service_deployment_brief(svc, rec)
+    del detail["targetServiceRevisionArn"]
+    detail["updatedAt"] = rec["updatedAt"]
+    detail["targetServiceRevision"] = _service_revision_summary(svc, rec["deploymentId"], rec)
+    source = next((r for r in records if r["deploymentId"] == rec.get("sourceDeploymentId")), None)
+    if source is not None:
+        detail["sourceServiceRevisions"] = [
+            _service_revision_summary(svc, source["deploymentId"], source)]
+    return detail
+
+
+def _epoch(iso):
+    from datetime import datetime
+    return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
 
 
 def _list_service_deployments(data):
-    return json_response({"serviceDeployments": []})
+    cluster_name = _resolve_cluster_name(data.get("cluster", "default"))
+    if cluster_name is None or cluster_name not in _clusters:
+        return error_response_json("ClusterNotFoundException", "Cluster not found.", 400)
+    svc_ref = _resolve_service_ref(data.get("service", ""))
+    if svc_ref is None or not svc_ref[0] or svc_ref[1] not in (None, cluster_name):
+        return error_response_json("ServiceNotFoundException", "Service not found.", 400)
+    svc = _services.get(f"{cluster_name}/{svc_ref[0]}")
+    if not svc:
+        return error_response_json("ServiceNotFoundException", "Service not found.", 400)
+
+    statuses = data.get("status") or []
+    invalid = [st for st in statuses if st not in _SERVICE_DEPLOYMENT_STATUSES]
+    if invalid:
+        return error_response_json(
+            "InvalidParameterException",
+            f"1 validation error detected: Value '[{', '.join(invalid)}]' at 'statusFilter' "
+            "failed to satisfy constraint: Member must satisfy constraint: "
+            f"[Member must satisfy enum value set: [{', '.join(_SERVICE_DEPLOYMENT_STATUSES)}]]",
+            400)
+    created = data.get("createdAt") or {}
+    after, before = created.get("after"), created.get("before")
+
+    with resource_lock("ecs-service", f"{cluster_name}/{svc['serviceName']}"):
+        records = _sync_service_deployments(svc)
+        briefs = []
+        for rec in reversed(records):  # newest first
+            created_at = _epoch(rec["createdAt"])
+            if statuses and rec["status"] not in statuses:
+                continue
+            if after is not None and created_at < after:
+                continue
+            if before is not None and created_at > before:
+                continue
+            briefs.append(_service_deployment_brief(svc, rec))
+    return json_response({"serviceDeployments": _sanitize(briefs)})
+
+
+def _describe_service_deployments(data):
+    arns = data.get("serviceDeploymentArns") or []
+    if not arns:
+        return error_response_json(
+            "InvalidParameterException", "The Service ARN provided is invalid.", 400)
+    found = []
+    for arn in arns:
+        tail = _ecs_resource_tail(arn, "service-deployment") if isinstance(arn, str) else None
+        parts = tail.split("/") if tail else []
+        if len(parts) != 3 or not all(parts):
+            return error_response_json(
+                "InvalidParameterException", "The Service ARN provided is invalid.", 400)
+        cluster_name, service_name, _dep_id = parts
+        svc = _services.get(f"{cluster_name}/{service_name}")
+        rec = None
+        if svc:
+            rec = next((r for r in _sync_service_deployments(svc)
+                        if r["serviceDeploymentArn"] == arn), None)
+        if rec is None:
+            return error_response_json(
+                "InvalidParameterException", "The ServiceDeployment ARN is invalid.", 400)
+        found.append((svc, rec))
+    deployments = [
+        _service_deployment_detail(svc, rec, svc["_serviceDeployments"]) for svc, rec in found]
+    return json_response({"serviceDeployments": _sanitize(deployments), "failures": []})
 
 
 def _describe_service_revisions(data):
@@ -3577,7 +3805,7 @@ def _task_protection_targets(data):
             found.append(task)
         else:
             arn = task["taskArn"] if task else ref if ref.startswith("arn:") else \
-                f"arn:aws:ecs:{get_region()}:{get_account_id()}:task/{cluster_name}/{ref}"
+                _arn(f"task/{cluster_name}/{ref}")
             failures.append({"arn": arn, "reason": "TASK_NOT_VALID" if task else "MISSING"})
     return (found, failures), None
 
@@ -3622,6 +3850,869 @@ def _describe_container_instances(data):
 # ---------------------------------------------------------------------------
 # Action map (X-Amz-Target dispatch)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Gateways, gateway routes and Express gateway services. A gateway is a
+# host-shared ALB; each route and Express service is a host-header rule on it.
+# ---------------------------------------------------------------------------
+
+_gateways = AccountRegionScopedDict()      # gateway arn -> record
+_tokens = AccountRegionScopedDict()        # clientToken -> gateway arn
+_associations = AccountRegionScopedDict()  # "gatewayArn|clusterArn" -> record
+_routes = AccountRegionScopedDict()        # route arn -> record
+_express = AccountRegionScopedDict()       # service arn -> record
+
+_NO_GATEWAY = "You are not authorized to perform this operation on the specified gateway, or it does not exist."
+_GATEWAY_STATUSES = ("ACTIVE", "UPDATE_IN_PROGRESS", "UPDATE_COMPLETE", "UPDATE_FAILED", "DELETED")
+_ROUTE_STATUSES = ("ACTIVE", "CREATE_IN_PROGRESS", "CREATE_FAILED", "UPDATE_IN_PROGRESS",
+                   "UPDATE_FAILED", "DELETE_IN_PROGRESS", "DELETE_FAILED")
+_HTTP_DESYNC = ("monitor", "defensive", "strictest")
+_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_ROUTE_ARN_RE = re.compile(r"^arn:aws[a-z-]*:ecs:[a-z0-9-]+:\d{12}:gateway-route/[^/]+/[^/]+/[^/]+$")
+_FARGATE_CPU = ("256", "512", "1024", "2048", "4096", "8192", "16384")
+_RULE_PRIORITY = 44990
+
+
+def _invalid(message):
+    return error_response_json("InvalidParameterException", message)
+
+
+def _gateway_reset():
+    _gateways.clear()
+    _tokens.clear()
+    _associations.clear()
+    _routes.clear()
+    _express.clear()
+
+
+def _gateway_state():
+    return {"gateways": copy.deepcopy(_gateways), "tokens": copy.deepcopy(_tokens),
+            "associations": copy.deepcopy(_associations), "routes": copy.deepcopy(_routes),
+            "express": copy.deepcopy(_express)}
+
+
+def _gateway_load_state(data):
+    if not data:
+        return
+    _gateways.update(data.get("gateways", {}))
+    _tokens.update(data.get("tokens", {}))
+    _associations.update(data.get("associations", {}))
+    _routes.update(data.get("routes", {}))
+    _express.update(data.get("express", {}))
+
+
+# ---------------------------------------------------------------------------
+# Paging
+# ---------------------------------------------------------------------------
+
+def _page(items, data, token_code="ClientException", max_check=True):
+    max_results = data.get("maxResults")
+    if max_check and max_results is not None and not 1 <= int(max_results) <= 100:
+        return None, None, error_response_json("ClientException", "maxResults must be between 1 and 100")
+    start = 0
+    token = data.get("nextToken")
+    if token:
+        try:
+            start = int(json.loads(base64.urlsafe_b64decode(token.encode()))["o"])
+        except Exception:
+            return None, None, error_response_json(token_code, "Invalid nextToken")
+    size = int(max_results) if max_results else 100
+    page = items[start:start + size]
+    nxt = None
+    if start + size < len(items):
+        nxt = base64.urlsafe_b64encode(json.dumps({"o": start + size}).encode()).decode()
+    return page, nxt, None
+
+
+def _with_token(body, nxt):
+    if nxt:
+        body["nextToken"] = nxt
+    return json_response(body)
+
+
+# ---------------------------------------------------------------------------
+# Gateway lookup
+# ---------------------------------------------------------------------------
+
+def _find_gateway(ref):
+    """(record, missing_by_arn): record is None when the gateway does not exist."""
+    ref = ref or ""
+    if ref.startswith("arn:"):
+        return _gateways.get(ref), True
+    for gw in _gateways.values():
+        if gw["name"] == ref:
+            return gw, False
+    return None, False
+
+
+def _gateway_or_error(ref, by_arn_error):
+    gw, by_arn = _find_gateway(ref)
+    if gw:
+        return gw, None
+    if not by_arn:
+        return None, error_response_json("AccessDeniedException", _NO_GATEWAY)
+    return None, by_arn_error(ref)
+
+
+def _gateway_not_found(ref):
+    return error_response_json("GatewayNotFoundException", f"Gateway not found: {ref}")
+
+
+def _cluster(ref):
+    """(cluster name, cluster record) or (name, None) when it does not exist."""
+    name = _resolve_cluster_name(ref or "default")
+    return name, _clusters.get(name) if name else None
+
+
+def _gateway_view(gw):
+    out = {k: copy.deepcopy(v) for k, v in gw.items() if not k.startswith("_")}
+    out["tags"] = copy.deepcopy(_tags.get(gw["gatewayArn"], []))
+    return out
+
+
+def _gateway_summary(gw, status=None):
+    return {"gatewayArn": gw["gatewayArn"], "name": gw["name"], "status": status or gw["status"]}
+
+
+def _validate_shared(shared):
+    if "maxAlbCount" in shared and int(shared["maxAlbCount"]) < 1:
+        return _invalid(f"maxAlbCount must be at least 1, got {shared['maxAlbCount']}")
+    if "httpDesync" in shared and shared["httpDesync"] not in _HTTP_DESYNC:
+        return _invalid(f"Invalid httpDesync '{shared['httpDesync']}'. Valid values are: [monitor, defensive, strictest]")
+    return None
+
+
+def _subnet_records(subnets):
+    """The EC2 records of the subnets, or None when any subnet is unknown here."""
+    from ministack.services import ec2
+    records = [ec2._subnets.get(sid) for sid in subnets or []]
+    return None if None in records else records
+
+
+# ---------------------------------------------------------------------------
+# Gateways
+# ---------------------------------------------------------------------------
+
+def create_gateway(data):
+    cfg = data.get("configuration")
+    if cfg is None:
+        return error_response_json("ServerException", "Service Unavailable. Please try again later.", 500)
+    shared = cfg.get("hostSharedAlb") if isinstance(cfg, dict) else None
+    if not isinstance(shared, dict):
+        return _invalid("configuration.hostSharedAlb is required; HOST_SHARED_ALB is the only supported configuration type")
+    name = data.get("name") or ""
+    if len(name) > 255:
+        return _invalid("gatewayName must not exceed 255 characters")
+    if not _NAME_RE.match(name):
+        return _invalid("gatewayName must start with a letter and contain only alphanumeric characters, hyphens, and underscores")
+    tags = data.get("tags") or []
+    if len(tags) > 49:
+        return _invalid(f"Number of tags must be less than or equal to 49, but {len(tags)} were provided")
+    protocol, port = shared.get("protocol", "HTTPS"), shared.get("port", 443)
+    if (protocol, port) != ("HTTPS", 443):
+        return _invalid(f"Only HTTPS on port 443 is currently supported, got protocol '{protocol}', port {port}")
+    err = _validate_shared(shared)
+    if err:
+        return err
+    network = shared.get("networkConfiguration") or {}
+    subnets = list(network.get("subnets") or [])
+    records = _subnet_records(subnets)
+    zones = [r.get("AvailabilityZone") for r in records or []]
+    if records is not None and len(set(zones)) == 1:
+        return _invalid("At least two subnets in two different Availability Zones must be specified, "
+                        f"but the provided subnets are in only one: '{zones[0]}'")
+
+    token = data.get("clientToken")
+    if token and token in _tokens and _tokens[token] in _gateways:
+        return json_response(_gateway_summary(_gateways[_tokens[token]]))
+    existing, _ = _find_gateway(name)
+    if existing:
+        return _invalid("The provided clientToken is not idempotent with a previous request. "
+                        f"A gateway with name {name} already exists. Resource: {existing['gatewayArn']}")
+
+    arn = _arn(f"gateway/{name}/{uuid.uuid4()}")
+    now = _iso()
+    net = {}
+    if network.get("inboundSecurityGroup"):
+        net["inboundSecurityGroup"] = network["inboundSecurityGroup"]
+    net["subnets"] = subnets
+    net["ipAddressType"] = network.get("ipAddressType", "ipv4")
+    scheme = shared.get("scheme", "internet-facing")
+    alb = {"networkConfiguration": net, "scheme": scheme}
+    for field in ("accessLogs", "webACLArn"):
+        if shared.get(field):
+            alb[field] = shared[field]
+    alb.update({"port": 443, "protocol": "HTTPS", "maxAlbCount": int(shared.get("maxAlbCount", 10)),
+                "currentAlbCount": 0, "httpDesync": shared.get("httpDesync", "defensive")})
+    if shared.get("testTrafficRules"):
+        alb["testTrafficRules"] = shared["testTrafficRules"]
+    gw = {
+        "gatewayArn": arn,
+        "name": name,
+        "status": "ACTIVE",
+        "infrastructureRoleArn": data.get("infrastructureRoleArn"),
+        "deletionProtection": data.get("deletionProtection", True),
+        "configuration": {"hostSharedAlb": alb},
+        "accessType": "PRIVATE" if scheme == "internal" else "PUBLIC",
+        "propagateTags": data.get("propagateTags", "GATEWAY"),
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    _gateways[arn] = gw
+    if token:
+        _tokens[token] = arn
+    if tags:
+        _tags[arn] = list(tags)
+    return json_response(_gateway_summary(gw))
+
+
+def describe_gateway(data):
+    ref = data.get("gateway", "")
+    gw, err = _gateway_or_error(ref, lambda r: error_response_json(
+        "ClientException", f"No gateway found with name {r.split('/')[1] if r.count('/') >= 2 else r} "
+                           f"for account {get_account_id()}"))
+    if err:
+        return err
+    return json_response({"gateway": _gateway_view(gw)})
+
+
+def update_gateway(data):
+    gw, err = _gateway_or_error(data.get("gateway", ""), _gateway_not_found)
+    if err:
+        return err
+    if not (data.get("infrastructureRoleArn") or "").strip():
+        return _invalid("infrastructureRoleArn is required and cannot be blank")
+    cfg = data.get("configuration")
+    if cfg is None:
+        return _invalid("configuration is required")
+    shared = cfg.get("hostSharedAlb") if isinstance(cfg, dict) else None
+    if not isinstance(shared, dict):
+        return _invalid("configuration.hostSharedAlb is required; HOST_SHARED_ALB is the only supported configuration type")
+    err = _validate_shared(shared)
+    if err:
+        return err
+    # Every updatable member is replaced; one left out returns to its default.
+    alb = gw["configuration"]["hostSharedAlb"]
+    net = alb["networkConfiguration"]
+    inbound = (shared.get("networkConfiguration") or {}).get("inboundSecurityGroup")
+    alb["networkConfiguration"] = {**({"inboundSecurityGroup": inbound} if inbound else {}),
+                                   "subnets": net.get("subnets", []), "ipAddressType": net.get("ipAddressType", "ipv4")}
+    for field in ("accessLogs", "webACLArn", "testTrafficRules"):
+        if shared.get(field):
+            alb[field] = shared[field]
+        else:
+            alb.pop(field, None)
+    alb["maxAlbCount"] = int(shared.get("maxAlbCount", 10))
+    alb["httpDesync"] = shared.get("httpDesync", "defensive")
+    gw["infrastructureRoleArn"] = data["infrastructureRoleArn"]
+    if "deletionProtection" in data:
+        gw["deletionProtection"] = bool(data["deletionProtection"])
+    gw["propagateTags"] = data.get("propagateTags", "GATEWAY")
+    gw["status"] = "UPDATE_COMPLETE"
+    gw["updatedAt"] = _iso()
+    return json_response(_gateway_summary(gw, "UPDATE_IN_PROGRESS"))
+
+
+def delete_gateway(data):
+    gw, err = _gateway_or_error(data.get("gateway", ""), _gateway_not_found)
+    if err:
+        return err
+    if gw.get("deletionProtection"):
+        return error_response_json("ClientException", "Gateway has deletion protection enabled. Disable it before deleting.")
+    if any(a["gatewayArn"] == gw["gatewayArn"] for a in _associations.values()):
+        return error_response_json("ClientException", "Cannot delete gateway with active cluster associations. Disassociate all clusters first.")
+    _teardown_gateway_alb(gw)
+    _gateways.pop(gw["gatewayArn"], None)
+    for token, arn in list(_tokens.items()):
+        if arn == gw["gatewayArn"]:
+            _tokens.pop(token, None)
+    _tags.pop(gw["gatewayArn"], None)
+    return json_response(_gateway_summary(gw, "DELETED"))
+
+
+def list_gateways(data):
+    names = data.get("names") or []
+    if len(names) > 10:
+        return _invalid("Names filter exceeds maximum length of 10")
+    statuses = data.get("status") or []
+    for s in statuses:
+        if s not in _GATEWAY_STATUSES:
+            return error_response_json("ClientException", f"Invalid status filter value: {s}")
+    items = sorted(_gateways.values(), key=lambda g: g["createdAt"])
+    if names:
+        items = [g for g in items if g["name"] in names or g["gatewayArn"] in names]
+    if statuses:
+        items = [g for g in items if g["status"] in statuses]
+    page, nxt, err = _page(items, data)
+    if err:
+        return err
+    return _with_token({"gateways": [{**_gateway_summary(g), "createdAt": g["createdAt"]} for g in page]}, nxt)
+
+
+def describe_gateway_resources(data):
+    gw, err = _gateway_or_error(data.get("gateway", ""), lambda r: error_response_json(
+        "ServerException", "Service Unavailable. Please try again later.", 500))
+    if err:
+        return err
+    resources = []
+    lb = gw.get("_alb")
+    if lb:
+        resources.append({"loadBalancerArn": lb["loadBalancerArn"], "listenerArn": lb["listenerArn"],
+                          "gatewayRouteArns": [r["gatewayRouteArn"] for r in _routes.values()
+                                               if r["gatewayArn"] == gw["gatewayArn"]]})
+    page, nxt, err = _page(resources, data, token_code="InvalidParameterException", max_check=False)
+    if err:
+        return err
+    return _with_token({"gatewayResources": {"gatewayArn": gw["gatewayArn"], "resources": {"hostSharedAlb": page}}}, nxt)
+
+
+# ---------------------------------------------------------------------------
+# Cluster associations
+# ---------------------------------------------------------------------------
+
+def _assoc_key(gateway_arn, cluster_arn):
+    return f"{gateway_arn}|{cluster_arn}"
+
+
+def associate_gateway_with_cluster(data):
+    gw, err = _gateway_or_error(data.get("gateway", ""), _gateway_not_found)
+    if err:
+        return err
+    cluster_name, cluster = _cluster(data.get("cluster"))
+    if not cluster:
+        return error_response_json("ClusterNotFoundException", "Cluster not found.")
+    key = _assoc_key(gw["gatewayArn"], cluster["clusterArn"])
+    if key not in _associations:
+        _associations[key] = {"gatewayArn": gw["gatewayArn"], "clusterArn": cluster["clusterArn"], "status": "ACTIVE"}
+        _sync_cluster_routes(cluster_name)
+    return json_response(dict(_associations[key]))
+
+
+def disassociate_gateway_from_cluster(data):
+    gw, err = _gateway_or_error(data.get("gateway", ""), _gateway_not_found)
+    if err:
+        return err
+    cluster_name, cluster = _cluster(data.get("cluster"))
+    cluster_arn = cluster["clusterArn"] if cluster else _arn(f"cluster/{cluster_name or data.get('cluster')}")
+    key = _assoc_key(gw["gatewayArn"], cluster_arn)
+    if key not in _associations:
+        return json_response({"gatewayArn": gw["gatewayArn"], "clusterArn": cluster_arn, "status": "INACTIVE"})
+    _associations.pop(key)
+    had_routes = any(r["gatewayArn"] == gw["gatewayArn"] and r["clusterArn"] == cluster_arn for r in _routes.values())
+    _sync_cluster_routes(cluster_name)
+    return json_response({"gatewayArn": gw["gatewayArn"], "clusterArn": cluster_arn,
+                          "status": "DISASSOCIATING" if had_routes else "INACTIVE"})
+
+
+def list_gateway_cluster_associations(data):
+    items = list(_associations.values())
+    if data.get("gateway"):
+        gw, err = _gateway_or_error(data["gateway"], lambda r: error_response_json("AccessDeniedException", _NO_GATEWAY))
+        if err:
+            return err
+        items = [a for a in items if a["gatewayArn"] == gw["gatewayArn"]]
+    if data.get("cluster"):
+        _name, cluster = _cluster(data["cluster"])
+        items = [a for a in items if cluster and a["clusterArn"] == cluster["clusterArn"]]
+    if data.get("status"):
+        items = [a for a in items if a["status"] in data["status"]]
+    page, nxt, err = _page(items, data)
+    if err:
+        return err
+    return _with_token({"gatewayClusterAssociations": [dict(a) for a in page]}, nxt)
+
+
+# ---------------------------------------------------------------------------
+# Gateway routes (CreateService / UpdateService gatewayConnectors)
+# ---------------------------------------------------------------------------
+
+def validate_connectors(cluster_arn, task_def, connectors):
+    """The error CreateService / UpdateService answers for these gatewayConnectors, or None."""
+    if not connectors:
+        return None
+    if not any(a["clusterArn"] == cluster_arn and a["status"] == "ACTIVE" for a in _associations.values()):
+        return _invalid(f"gatewayConnectors were specified but no gateways are associated with cluster {cluster_arn}")
+    names = {pm.get("name") for c in (task_def or {}).get("containerDefinitions", [])
+             for pm in c.get("portMappings", []) if pm.get("name")}
+    for connector in connectors:
+        if connector.get("portName") not in names:
+            return _invalid(f"portName '{connector.get('portName')}' not found in task definition portMappings")
+    return None
+
+
+def _container_port(svc, port_name):
+    td = _task_defs.get(_resolve_td_key(svc.get("taskDefinition", "")) or "", {})
+    for c in td.get("containerDefinitions", []):
+        for pm in c.get("portMappings", []):
+            if pm.get("name") == port_name:
+                return int(pm.get("containerPort", 80))
+    return 80
+
+
+def _url_prefix(name):
+    return re.sub(r"[^a-z0-9]", "", (name or "").lower())[:2] or "sv"
+
+
+def _sync_cluster_routes(cluster_name):
+    for key, svc in list(_services.items()):
+        if key.startswith(f"{cluster_name}/") and svc.get("_gateway_connectors") is not None:
+            sync_service_routes(cluster_name, svc)
+
+
+def sync_service_routes(cluster_name, svc):
+    """Bring the service's gateway routes in line with its connectors and the cluster's gateways."""
+    connectors = (svc.get("_gateway_connectors") or []) if svc.get("status") == "ACTIVE" else []
+    gateways = [a["gatewayArn"] for a in _associations.values()
+                if a["clusterArn"] == svc["clusterArn"] and a["status"] == "ACTIVE" and a["gatewayArn"] in _gateways]
+    wanted = {(g, c["portName"]) for g in gateways for c in connectors}
+    have = {(r["gatewayArn"], r["serviceContainerPortName"]): r for r in _routes.values()
+            if r["serviceArn"] == svc["serviceArn"]}
+    for key, route in have.items():
+        if key not in wanted:
+            _remove_route(svc, route)
+    for gateway_arn, port_name in sorted(wanted - set(have)):
+        _add_route(svc, _gateways[gateway_arn], port_name)
+    _sync_service_targets(cluster_name, svc)
+
+
+def _add_route(svc, gw, port_name):
+    lb = _ensure_gateway_alb(gw)
+    host = f"{_url_prefix(svc['serviceName'])}-{uuid.uuid4().hex}.ecs.{get_region()}.on.aws"
+    port = _container_port(svc, port_name)
+    tg_arn = _alb_target_group(gw["configuration"]["hostSharedAlb"]["networkConfiguration"]["subnets"], port)
+    priority = _RULE_PRIORITY - sum(1 for r in _routes.values() if r["gatewayArn"] == gw["gatewayArn"])
+    rule_arn = _alb_rule(lb["listenerArn"], priority, host, tg_arn)
+    route_arn = _arn(f"gateway-route/{gw['name']}/{gw['gatewayArn'].rsplit('/', 1)[1]}/{uuid.uuid4()}")
+    _routes[route_arn] = {
+        "gatewayRouteArn": route_arn,
+        "gatewayArn": gw["gatewayArn"],
+        "clusterArn": svc["clusterArn"],
+        "serviceArn": svc["serviceArn"],
+        "serviceContainerPortName": port_name,
+        "status": "ACTIVE",
+        "_serviceUrl": f"https://{host}",
+        "_listenerRuleArn": rule_arn,
+        "_targetGroupArn": tg_arn,
+    }
+    svc.setdefault("_gateway_lbs", []).append({"targetGroupArn": tg_arn, "containerPort": port})
+
+
+def _remove_route(svc, route):
+    from ministack.services import alb
+    _routes.pop(route["gatewayRouteArn"], None)
+    svc["_gateway_lbs"] = [lb for lb in svc.get("_gateway_lbs") or [] if lb["targetGroupArn"] != route["_targetGroupArn"]]
+    alb._delete_rule({"RuleArn": route["_listenerRuleArn"]})
+    alb._delete_tg({"TargetGroupArn": route["_targetGroupArn"]})
+    gw = _gateways.get(route["gatewayArn"])
+    if gw and not any(r["gatewayArn"] == gw["gatewayArn"] for r in _routes.values()):
+        _teardown_gateway_alb(gw)
+
+
+def _route_summary(route):
+    return {k: v for k, v in route.items() if not k.startswith("_")}
+
+
+def list_gateway_routes(data):
+    statuses = data.get("status") or []
+    for s in statuses:
+        if s not in _ROUTE_STATUSES:
+            return error_response_json("ClientException", f"Invalid status filter value: {s}")
+    items = list(_routes.values())
+    if data.get("gateway"):
+        gw, err = _gateway_or_error(data["gateway"], _gateway_not_found)
+        if err:
+            return err
+        items = [r for r in items if r["gatewayArn"] == gw["gatewayArn"]]
+    if data.get("cluster"):
+        _name, cluster = _cluster(data["cluster"])
+        items = [r for r in items if cluster and r["clusterArn"] == cluster["clusterArn"]]
+    if data.get("service"):
+        ref = data["service"]
+        items = [r for r in items if r["serviceArn"] == ref or r["serviceArn"].rsplit("/", 1)[1] == ref]
+    if data.get("serviceContainerPortName"):
+        items = [r for r in items if r["serviceContainerPortName"] == data["serviceContainerPortName"]]
+    if statuses:
+        items = [r for r in items if r["status"] in statuses]
+    page, nxt, err = _page(items, data)
+    if err:
+        return err
+    return _with_token({"gatewayRoutes": [_route_summary(r) for r in page]}, nxt)
+
+
+def describe_gateway_route(data):
+    arn = data.get("gatewayRouteArn") or ""
+    if not _ROUTE_ARN_RE.match(arn):
+        return _invalid("The gateway route ARN is invalid")
+    route = _routes.get(arn)
+    if not route:
+        return error_response_json("ResourceNotFoundException", "Gateway route not found.")
+    gw = _gateways.get(route["gatewayArn"]) or {}
+    lb = gw.get("_alb") or {}
+    return json_response({"gatewayRoute": {
+        "gatewayRouteArn": arn,
+        "serviceArn": route["serviceArn"],
+        "serviceContainerPortName": route["serviceContainerPortName"],
+        "status": route["status"],
+        "serviceUrl": route["_serviceUrl"],
+        "resources": {"hostSharedAlb": [{"loadBalancerArn": lb.get("loadBalancerArn"),
+                                         "listenerArn": lb.get("listenerArn"),
+                                         "listenerRuleArn": route["_listenerRuleArn"]}]},
+    }})
+
+
+# ---------------------------------------------------------------------------
+# Load balancer plumbing (built in the ALB emulator)
+# ---------------------------------------------------------------------------
+
+def _vpc_of(subnets):
+    from ministack.services import ec2
+    return next((r["VpcId"] for r in (ec2._subnets.get(sid) for sid in subnets or []) if r and r.get("VpcId")), None)
+
+
+def _alb_create(name, scheme, ip_type, subnets, tags):
+    from ministack.services import alb
+    params = {"Name": name, "Type": "application", "Scheme": scheme, "IpAddressType": ip_type}
+    vpc = _vpc_of(subnets)
+    if vpc:
+        params["VpcId"] = vpc
+    for i, sid in enumerate(subnets or [], 1):
+        params[f"Subnets.member.{i}"] = sid
+    for i, (k, v) in enumerate(tags, 1):
+        params[f"Tags.member.{i}.Key"] = k
+        params[f"Tags.member.{i}.Value"] = v
+    alb._create_lb(params)
+    lb_arn = next(lb["LoadBalancerArn"] for lb in alb._lbs.values() if lb["LoadBalancerName"] == name)
+    alb._create_listener({
+        "LoadBalancerArn": lb_arn, "Protocol": "HTTPS", "Port": "443",
+        "DefaultActions.member.1.Type": "fixed-response",
+        "DefaultActions.member.1.FixedResponseConfig.StatusCode": "404",
+        "DefaultActions.member.1.FixedResponseConfig.ContentType": "text/plain",
+        "DefaultActions.member.1.FixedResponseConfig.MessageBody": "Not Found",
+    })
+    listener_arn = next(l["ListenerArn"] for l in alb._listeners.values() if l["LoadBalancerArn"] == lb_arn)
+    return {"loadBalancerArn": lb_arn, "listenerArn": listener_arn}
+
+
+def _alb_target_group(subnets, port):
+    from ministack.services import alb
+    name = f"ecs-gateway-tg-{secrets.token_hex(9)[:17]}"
+    params = {"Name": name, "Protocol": "HTTP", "Port": str(port), "TargetType": "ip"}
+    vpc = _vpc_of(subnets)
+    if vpc:
+        params["VpcId"] = vpc
+    alb._create_tg(params)
+    return next(tg["TargetGroupArn"] for tg in alb._tgs.values() if tg["TargetGroupName"] == name)
+
+
+def _alb_rule(listener_arn, priority, host, tg_arn):
+    from ministack.services import alb
+    before = {r["RuleArn"] for r in alb._rules.values()}
+    alb._create_rule({
+        "ListenerArn": listener_arn, "Priority": str(priority),
+        "Conditions.member.1.Field": "host-header",
+        "Conditions.member.1.Values.member.1": host,
+        "Actions.member.1.Type": "forward",
+        "Actions.member.1.TargetGroupArn": tg_arn,
+    })
+    return next(r["RuleArn"] for r in alb._rules.values() if r["RuleArn"] not in before)
+
+
+def _alb_delete(lb):
+    from ministack.services import alb
+    listener_arn = lb.get("listenerArn")
+    for rule_arn in [r["RuleArn"] for r in alb._rules.values() if r.get("ListenerArn") == listener_arn]:
+        alb._rules.pop(rule_arn, None)
+        alb._tags.pop(rule_arn, None)
+    alb._delete_listener({"ListenerArn": listener_arn})
+    alb._delete_lb({"LoadBalancerArn": lb["loadBalancerArn"]})
+
+
+def _ensure_gateway_alb(gw):
+    if gw.get("_alb"):
+        return gw["_alb"]
+    alb_cfg = gw["configuration"]["hostSharedAlb"]
+    tags = [("aws:ecs:gateway-arn", gw["gatewayArn"]), ("AmazonECSManaged", "true")]
+    if gw.get("propagateTags") == "GATEWAY":
+        tags += [(t["key"], t["value"]) for t in _tags.get(gw["gatewayArn"], [])]
+    gw["_alb"] = _alb_create(f"ecs-gateway-alb-{str(uuid.uuid4())[:16]}", alb_cfg["scheme"],
+                             alb_cfg["networkConfiguration"].get("ipAddressType", "ipv4"),
+                             alb_cfg["networkConfiguration"].get("subnets"), tags)
+    alb_cfg["currentAlbCount"] = 1
+    return gw["_alb"]
+
+
+def _teardown_gateway_alb(gw):
+    lb = gw.pop("_alb", None)
+    if lb:
+        _alb_delete(lb)
+    gw["configuration"]["hostSharedAlb"]["currentAlbCount"] = 0
+
+
+# ---------------------------------------------------------------------------
+# Express gateway services
+# ---------------------------------------------------------------------------
+
+def _service_arn_error(arn):
+    if not (arn or "").startswith("arn:"):
+        return _invalid(f"ServiceArn is not valid: ARNs must start with 'arn:': {arn}")
+    return None
+
+
+def _cpu_error(cpu):
+    if cpu is None or str(cpu) in _FARGATE_CPU:
+        return None
+    try:
+        return _invalid(f"Invalid vCPU {float(cpu) / 1024}")
+    except (TypeError, ValueError):
+        return _invalid(f"Invalid vCPU {cpu}")
+
+
+def _express_task_definition(rec, cfg):
+    container = cfg["primaryContainer"]
+    logs = container.get("awsLogsConfiguration") or {}
+    cdef = {
+        "name": "Main",
+        "image": container["image"],
+        "essential": True,
+        "portMappings": [{"name": "http", "containerPort": container.get("containerPort", 80), "protocol": "tcp"}],
+        "environment": container.get("environment") or [],
+        "logConfiguration": {"logDriver": "awslogs", "options": {
+            "awslogs-group": logs.get("logGroup"), "awslogs-region": get_region(),
+            "awslogs-stream-prefix": logs.get("logStreamPrefix", "ecs")}},
+    }
+    for field in ("command", "secrets", "repositoryCredentials"):
+        if container.get(field):
+            cdef[field] = container[field]
+    td = {
+        "family": f"{rec['_clusterName']}-{rec['serviceName']}",
+        "requiresCompatibilities": ["FARGATE"],
+        "networkMode": "awsvpc",
+        "cpu": cfg["cpu"],
+        "memory": cfg["memory"],
+        "runtimePlatform": {"cpuArchitecture": cfg["cpuArchitecture"], "operatingSystemFamily": "LINUX"},
+        "containerDefinitions": [cdef],
+    }
+    if cfg.get("executionRoleArn"):
+        td["executionRoleArn"] = cfg["executionRoleArn"]
+    if cfg.get("taskRoleArn"):
+        td["taskRoleArn"] = cfg["taskRoleArn"]
+    status, _h, body = _register_task_definition(td)
+    return json.loads(body)["taskDefinition"]["taskDefinitionArn"]
+
+
+def _express_revision_arn(rec, svc):
+    deployment = (svc.get("deployments") or [{}])[0].get("id", "")
+    rid = "".join(ch for ch in deployment.split("/")[-1] if ch.isdigit()) or str(secrets.randbits(62))
+    return _arn(f"service-revision/{rec['_clusterName']}/{rec['serviceName']}/{rid}")
+
+
+def _express_primary(given, default_logs):
+    primary = {"image": given["image"], "containerPort": given.get("containerPort", 80),
+               "awsLogsConfiguration": given.get("awsLogsConfiguration") or default_logs}
+    for field in ("repositoryCredentials", "command", "environment", "secrets"):
+        if given.get(field):
+            primary[field] = given[field]
+    return primary
+
+
+def _express_view(rec, include_tags):
+    out = {"cluster": rec["cluster"], "serviceName": rec["serviceName"], "serviceArn": rec["serviceArn"]}
+    if rec["status"]["statusCode"] == "ACTIVE":
+        out["infrastructureRoleArn"] = rec["infrastructureRoleArn"]
+    out["status"] = dict(rec["status"])
+    out["activeConfigurations"] = copy.deepcopy(rec["activeConfigurations"])
+    if include_tags:
+        out["tags"] = copy.deepcopy(_tags.get(rec["serviceArn"], []))
+    out["createdAt"] = rec["createdAt"]
+    if rec["status"]["statusCode"] == "ACTIVE":
+        out["updatedAt"] = rec["updatedAt"]
+    return out
+
+
+def create_express_gateway_service(data):
+    container = data.get("primaryContainer") or {}
+    if not container.get("image"):
+        return _invalid("PrimaryContainer Image must be provided.")
+    cluster_ref = data.get("cluster") or "default"
+    cluster_name, cluster = _cluster(cluster_ref)
+    if not cluster and cluster_ref == "default":
+        _create_cluster({"clusterName": "default"})
+        cluster_name, cluster = _cluster("default")
+    if not cluster:
+        return error_response_json("ClusterNotFoundException", "Cluster not found.")
+    err = _cpu_error(data.get("cpu"))
+    if err:
+        return err
+    name = data.get("serviceName") or f"express-{secrets.token_hex(4)}"
+    existing = _services.get(f"{cluster_name}/{name}")
+    if existing and existing.get("status") == "ACTIVE":
+        return _invalid("Creation of service was not idempotent.")
+
+    service_arn = _arn(f"service/{cluster_name}/{name}")
+    host = f"{_url_prefix(name)}-{uuid.uuid4().hex}.ecs.{get_region()}.on.aws"
+    primary = _express_primary(container, {"logGroup": f"/aws/ecs/{cluster_name}/{name}-{secrets.token_hex(2)}",
+                                            "logStreamPrefix": "ecs"})
+    network = data.get("networkConfiguration") or {}
+    cfg = {"executionRoleArn": data.get("executionRoleArn")}
+    if data.get("taskRoleArn"):
+        cfg["taskRoleArn"] = data["taskRoleArn"]
+    cfg.update({"cpu": str(data.get("cpu") or "256"), "memory": str(data.get("memory") or "512"),
+                "cpuArchitecture": data.get("cpuArchitecture", "X86_64"),
+                "networkConfiguration": {k: network[k] for k in ("securityGroups", "subnets") if k in network},
+                "healthCheckPath": data.get("healthCheckPath", "/"), "primaryContainer": primary})
+    if data.get("scalingTarget"):
+        cfg["scalingTarget"] = data["scalingTarget"]
+    cfg["ingressPaths"] = [{"accessType": "PUBLIC", "endpoint": f"https://{host}"}]
+    rec = {"serviceArn": service_arn, "cluster": cluster["clusterArn"], "serviceName": name,
+           "infrastructureRoleArn": data.get("infrastructureRoleArn"), "status": {"statusCode": "ACTIVE"},
+           "_clusterName": cluster_name, "_host": host}
+    td_arn = _express_task_definition(rec, cfg)
+    min_tasks = (data.get("scalingTarget") or {}).get("minTaskCount", 1)
+    tags = data.get("tags") or []
+    status, _h, body = _create_service({
+        "cluster": cluster_name, "serviceName": name, "taskDefinition": td_arn, "desiredCount": min_tasks,
+        "launchType": "FARGATE", "propagateTags": "SERVICE", "enableECSManagedTags": True, "tags": tags,
+        "networkConfiguration": {"awsvpcConfiguration": {"subnets": network.get("subnets", []),
+                                                         "securityGroups": network.get("securityGroups", []),
+                                                         "assignPublicIp": "ENABLED"}},
+    })
+    if status >= 300:
+        return status, _h, body
+    svc = _services[f"{cluster_name}/{name}"]
+    now = svc["createdAt"]
+    lb = _alb_create(f"ecs-express-gateway-alb-{secrets.token_hex(4)}", "internet-facing", "ipv4",
+                     network.get("subnets"), [("AmazonECSManaged", "true")] + [(t["key"], t["value"]) for t in tags])
+    tg_arn = _alb_target_group(network.get("subnets"), primary["containerPort"])
+    _alb_rule(lb["listenerArn"], _RULE_PRIORITY, host, tg_arn)
+    rec["_alb"] = {**lb, "targetGroupArn": tg_arn}
+    svc["_gateway_lbs"] = [{"targetGroupArn": tg_arn, "containerPort": primary["containerPort"]}]
+    _sync_service_targets(cluster_name, svc)
+
+    rec["activeConfigurations"] = [{"serviceRevisionArn": _express_revision_arn(rec, svc), **cfg, "createdAt": now}]
+    rec["activeConfigurations"][0]["_taskDefinitionArn"] = td_arn
+    rec["createdAt"] = rec["updatedAt"] = now
+    _express[service_arn] = rec
+    view = _express_view(rec, include_tags=bool(tags))
+    view.pop("updatedAt", None)
+    for c in view["activeConfigurations"]:
+        c.pop("_taskDefinitionArn", None)
+    return json_response({"service": view})
+
+
+def _public_configs(rec):
+    out = []
+    for c in copy.deepcopy(rec["activeConfigurations"]):
+        td = c.pop("_taskDefinitionArn", None)
+        ordered = {"serviceRevisionArn": c.pop("serviceRevisionArn")}
+        for field in ("executionRoleArn", "taskRoleArn"):
+            if field in c:
+                ordered[field] = c.pop(field)
+        ordered["taskDefinitionArn"] = td
+        ordered.update(c)
+        out.append(ordered)
+    return out
+
+
+def describe_express_gateway_service(data):
+    arn = data.get("serviceArn")
+    err = _service_arn_error(arn)
+    if err:
+        return err
+    rec = _express.get(arn)
+    if not rec:
+        return error_response_json("ResourceNotFoundException", "Service not found")
+    view = _express_view(rec, include_tags="TAGS" in (data.get("include") or []))
+    view["activeConfigurations"] = _public_configs(rec)
+    return json_response({"service": view})
+
+
+def update_express_gateway_service(data):
+    arn = data.get("serviceArn")
+    err = _service_arn_error(arn)
+    if err:
+        return err
+    rec = _express.get(arn)
+    if not rec or rec["status"]["statusCode"] != "ACTIVE":
+        return _invalid(f"Resource not found: {arn}")
+    err = _cpu_error(data.get("cpu"))
+    if err:
+        return err
+    current = {k: v for k, v in rec["activeConfigurations"][0].items()
+               if k not in ("serviceRevisionArn", "createdAt", "_taskDefinitionArn")}
+    cfg = copy.deepcopy(current)
+    for field in ("executionRoleArn", "taskRoleArn", "cpu", "memory", "cpuArchitecture",
+                  "healthCheckPath", "scalingTarget", "networkConfiguration"):
+        if data.get(field) is not None:
+            cfg[field] = str(data[field]) if field in ("cpu", "memory") else data[field]
+    if data.get("primaryContainer"):
+        given = data["primaryContainer"]
+        if not given.get("image"):
+            return _invalid("PrimaryContainer Image must be provided.")
+        cfg["primaryContainer"] = _express_primary(given, cfg["primaryContainer"]["awsLogsConfiguration"])
+    td_arn = _express_task_definition(rec, cfg)
+    svc = _services[f"{rec['_clusterName']}/{rec['serviceName']}"]
+    update = {"cluster": rec["_clusterName"], "service": rec["serviceName"], "taskDefinition": td_arn}
+    if data.get("scalingTarget"):
+        update["desiredCount"] = data["scalingTarget"].get("minTaskCount", svc.get("desiredCount", 1))
+    _update_service(update)
+    now = _iso()
+    new = {"serviceRevisionArn": _express_revision_arn(rec, svc), **cfg, "createdAt": now, "_taskDefinitionArn": td_arn}
+    rec["activeConfigurations"] = [new]
+    target = {k: copy.deepcopy(v) for k, v in new.items() if k != "_taskDefinitionArn"}
+    target["networkConfiguration"] = {"securityGroups": cfg["networkConfiguration"].get("securityGroups", []),
+                                      "subnets": cfg["networkConfiguration"].get("subnets", [])}
+    target["primaryContainer"].setdefault("secrets", [])
+    return json_response({"service": {
+        "serviceArn": arn, "cluster": rec["cluster"], "serviceName": rec["serviceName"],
+        "status": dict(rec["status"]), "targetConfiguration": target,
+        "createdAt": rec["createdAt"], "updatedAt": rec["updatedAt"],
+    }})
+
+
+def delete_express_gateway_service(data):
+    arn = data.get("serviceArn")
+    err = _service_arn_error(arn)
+    if err:
+        return err
+    rec = _express.get(arn)
+    if not rec:
+        return error_response_json("ServiceNotFoundException", "Service not found")
+    if rec["status"]["statusCode"] != "ACTIVE":
+        return _invalid(f"Resource not found: {arn}")
+    svc = _services.get(f"{rec['_clusterName']}/{rec['serviceName']}")
+    if svc:
+        svc["_gateway_lbs"] = []
+        _delete_service({"cluster": rec["_clusterName"], "service": rec["serviceName"], "force": True})
+    lb = rec.pop("_alb", None)
+    if lb:
+        from ministack.services import alb
+        _alb_delete(lb)
+        alb._delete_tg({"TargetGroupArn": lb["targetGroupArn"]})
+    rec["status"] = {"statusCode": "DRAINING"}
+    return json_response({"service": {
+        "cluster": rec["_clusterName"], "serviceName": rec["serviceName"], "serviceArn": arn,
+        "status": {}, "activeConfigurations": [{"primaryContainer": {}}], "createdAt": rec["createdAt"],
+    }})
+
+
+_GATEWAY_ACTIONS = {
+    "CreateGateway": create_gateway,
+    "DescribeGateway": describe_gateway,
+    "UpdateGateway": update_gateway,
+    "DeleteGateway": delete_gateway,
+    "ListGateways": list_gateways,
+    "DescribeGatewayResources": describe_gateway_resources,
+    "AssociateGatewayWithCluster": associate_gateway_with_cluster,
+    "DisassociateGatewayFromCluster": disassociate_gateway_from_cluster,
+    "ListGatewayClusterAssociations": list_gateway_cluster_associations,
+    "ListGatewayRoutes": list_gateway_routes,
+    "DescribeGatewayRoute": describe_gateway_route,
+    "CreateExpressGatewayService": create_express_gateway_service,
+    "DescribeExpressGatewayService": describe_express_gateway_service,
+    "UpdateExpressGatewayService": update_express_gateway_service,
+    "DeleteExpressGatewayService": delete_express_gateway_service,
+}
+
 
 _ACTION_MAP = {
     "CreateCluster": _create_cluster,
@@ -3673,6 +4764,7 @@ _ACTION_MAP = {
     "DescribeContainerInstances": _describe_container_instances,
     "UpdateTaskProtection": _update_task_protection,
     "GetTaskProtection": _get_task_protection,
+    **_GATEWAY_ACTIONS,
 }
 
 
@@ -3709,4 +4801,5 @@ def reset():
     _account_settings.clear()
     _capacity_providers.clear()
     _attributes.clear()
+    _gateway_reset()
     ecs_metadata.reset()

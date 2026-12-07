@@ -1223,10 +1223,50 @@ def test_eventbridge_endpoints_and_partner_stubs(eb):
     assert acc["PartnerEventSourceAccounts"] == []
 
     es = eb.list_event_sources()
-    assert es["EventSources"] == []
+    assert not any(e["Name"] == "saas.src" for e in es["EventSources"])
 
     pe = eb.put_partner_events(Entries=[{"Source": "p", "DetailType": "t", "Detail": "{}"}])
     assert pe["FailedEntryCount"] == 0
+
+
+def test_eventbridge_list_event_sources_shows_partner_sources_for_the_account(eb):
+    tag = _uuid_mod.uuid4().hex[:8]
+    source = f"aws.partner/mongodb.com/stitch.trigger/{tag}"
+    eb.create_partner_event_source(Name=source, Account="000000000000")
+    eb.create_partner_event_source(Name=f"aws.partner/mongodb.com/other/{tag}", Account="111111111111")
+    try:
+        listed = eb.list_event_sources(NamePrefix="aws.partner/mongodb.com")["EventSources"]
+        mine = [e for e in listed if e["Name"].endswith(tag)]
+        assert [e["Name"] for e in mine] == [source]
+        assert mine[0]["Arn"] == f"arn:aws:events:us-east-1::event-source/{source}"
+        assert mine[0]["CreatedBy"] == "aws.partner/mongodb.com"
+        assert mine[0]["State"] == "PENDING" and mine[0]["CreationTime"]
+        eb.create_event_bus(Name=source, EventSourceName=source)
+        try:
+            listed = eb.list_event_sources(NamePrefix=source)["EventSources"]
+            assert [e["State"] for e in listed] == ["ACTIVE"]
+        finally:
+            eb.delete_event_bus(Name=source)
+    finally:
+        eb.delete_partner_event_source(Name=source, Account="000000000000")
+        eb.delete_partner_event_source(Name=f"aws.partner/mongodb.com/other/{tag}", Account="111111111111")
+
+
+def test_eventbridge_tags_on_a_partner_bus_rule(eb):
+    source = f"aws.partner/mongodb.com/stitch.trigger/rules-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_partner_event_source(Name=source, Account="000000000000")
+    eb.create_event_bus(Name=source, EventSourceName=source)
+    try:
+        arn = eb.put_rule(Name="r", EventBusName=source, EventPattern=json.dumps({"source": [source]}),
+                          Tags=[{"Key": "sst:app", "Value": "a"}])["RuleArn"]
+        assert arn.endswith(f":rule/{source}/r")
+        eb.tag_resource(ResourceARN=arn, Tags=[{"Key": "sst:stage", "Value": "s"}])
+        tags = eb.list_tags_for_resource(ResourceARN=arn)["Tags"]
+        assert sorted((t["Key"], t["Value"]) for t in tags) == [("sst:app", "a"), ("sst:stage", "s")]
+        eb.delete_rule(Name="r", EventBusName=source)
+    finally:
+        eb.delete_event_bus(Name=source)
+        eb.delete_partner_event_source(Name=source, Account="000000000000")
 
 
 def test_eventbridge_replay_lifecycle(eb):
@@ -2528,8 +2568,9 @@ def test_scheduler_cron_fires_after_scheduled_time(isolated_scheduler):
 def test_scheduler_cron_skips_before_scheduled_time(isolated_scheduler):
     """cron() rule does NOT dispatch before the next scheduled occurrence arrives."""
     _seed_rule(schedule="cron(0 * * * ? *)")  # every hour on the hour
-    # last_fired 10 s ago → next occurrence is ~59m50s from now → must not fire
-    _eb._rule_last_fired[_STATE_KEY] = _eb._now_ts() - 10
+    # last fired on this hour's occurrence → the next one is on the next hour → must not fire
+    now = _eb._now_ts()
+    _eb._rule_last_fired[_STATE_KEY] = now - now % 3600
     _eb._tick_scheduled_rules()
     isolated_scheduler.assert_not_called()
 
@@ -5289,6 +5330,33 @@ def test_eventbridge_archive_apis_validate_their_event_pattern(eb):
         "source": ["op.test"]}
 
 
+def test_eventbridge_put_rule_refuses_pattern_over_2048_characters(eb):
+    """AWS capture: 2048 characters pass and 2049 are refused, whitespace counted; 2048 characters of more
+    than 2048 UTF-8 bytes pass."""
+    bus = f"qa-eb-pattern-size-{_uuid_mod.uuid4().hex[:8]}"
+    eb.create_event_bus(Name=bus)
+
+    def pattern(n, fill="a"):
+        base = '{"source":["op.test"],"detail":{"k":[""]}}'
+        return '{"source":["op.test"],"detail":{"k":["' + fill * (n - len(base)) + '"]}}'
+
+    try:
+        eb.put_rule(Name="r2048", EventBusName=bus, EventPattern=pattern(2048), State="DISABLED")
+        eb.put_rule(Name="r2048-utf8", EventBusName=bus, EventPattern=pattern(2048, "é"), State="DISABLED")
+        for name, p in (("r2049", pattern(2049)), ("r2049-ws", pattern(2048).replace(":", ": ", 1))):
+            with pytest.raises(ClientError) as exc:
+                eb.put_rule(Name=name, EventBusName=bus, EventPattern=p, State="DISABLED")
+            assert exc.value.response["ResponseMetadata"]["HTTPStatusCode"] == 400
+            assert exc.value.response["Error"]["Code"] == "InvalidEventPatternException"
+            assert exc.value.response["Error"]["Message"] == (
+                f"Parameter EventPattern for rule {name} exceeds limit of 2048.")
+        assert {r["Name"] for r in eb.list_rules(EventBusName=bus)["Rules"]} == {"r2048", "r2048-utf8"}
+    finally:
+        for r in eb.list_rules(EventBusName=bus)["Rules"]:
+            eb.delete_rule(Name=r["Name"], EventBusName=bus)
+        eb.delete_event_bus(Name=bus)
+
+
 def _raw_event(source="op.test", detail='{"k": "v"}', **extra):
     """A stored event in the shape ``_pattern_event_view`` reads."""
     return {"Source": source, "DetailType": "T", "Detail": detail,
@@ -6801,3 +6869,145 @@ def test_schedule_publishing_to_a_bus_is_not_a_rules_forward(fwd, auth_enabled):
             scheduler.delete_schedule(Name=name)
         except ClientError:
             pass
+
+
+# ---------------------------------------------------------------------------
+# CloudWatch Logs log group targets. Captured on AWS (us-west-2, 2026-11-08):
+# each matched event is written whole, as one line in a new log stream, once a
+# resource policy lets events.amazonaws.com write to the group. Each test runs
+# in its own account, so its account resource policy has the account to itself.
+# ---------------------------------------------------------------------------
+
+def _logs_target_account():
+    account = f"{_uuid_mod.uuid4().int % 10**12:012d}"
+    return _xa_client("events", account), _xa_client("logs", account)
+
+
+def _logs_target(eb, logs, suffix):
+    """A log group and a rule on ``eb.logs.test`` events of this run that targets it; returns the group's name and ARN."""
+    group = f"/aws/events/eb-logs-{suffix}"
+    logs.create_log_group(logGroupName=group)
+    arn = logs.describe_log_groups(logGroupNamePrefix=group)["logGroups"][0]["arn"]
+    eb.put_rule(Name=f"eb-logs-{suffix}",
+                EventPattern=json.dumps({"source": ["eb.logs.test"], "detail": {"run": [suffix]}}))
+    eb.put_targets(Rule=f"eb-logs-{suffix}", Targets=[{"Id": "logs", "Arn": arn.removesuffix(":*")}])
+    return group, arn
+
+
+def _allow_events_to_write(logs, name, arn):
+    logs.put_resource_policy(policyName=name, policyDocument=json.dumps({
+        "Version": "2012-10-17",
+        "Statement": [{"Effect": "Allow",
+                       "Principal": {"Service": ["events.amazonaws.com", "delivery.logs.amazonaws.com"]},
+                       "Action": ["logs:CreateLogStream", "logs:PutLogEvents"], "Resource": arn}]}))
+
+
+def test_rule_writes_each_event_whole_to_a_log_group_target():
+    """Captured on AWS: a plain PutEvents leaves one line holding the whole event, in a new log stream,
+    timestamped with the event's time."""
+    from datetime import datetime, timezone
+
+    eb, logs = _logs_target_account()
+    suffix = _uuid_mod.uuid4().hex[:8]
+    group, arn = _logs_target(eb, logs, suffix)
+    _allow_events_to_write(logs, f"eb-logs-{suffix}", arn)
+
+    for n in (1, 2):
+        resp = eb.put_events(Entries=[{"Source": "eb.logs.test", "DetailType": "Capture Check",
+                                       "Detail": json.dumps({"run": suffix, "n": n})}])
+        assert resp["FailedEntryCount"] == 0
+
+    streams = logs.describe_log_streams(logGroupName=group)["logStreams"]
+    assert len(streams) == 2
+    lines = [line for s in streams
+             for line in logs.get_log_events(logGroupName=group, logStreamName=s["logStreamName"])["events"]]
+    assert len(lines) == 2
+    events = sorted((json.loads(line["message"]) for line in lines), key=lambda e: e["detail"]["n"])
+    assert [e["detail"] for e in events] == [{"run": suffix, "n": 1}, {"run": suffix, "n": 2}]
+    assert set(events[0]) == {"version", "id", "detail-type", "source", "account", "time", "region",
+                              "resources", "detail"}
+    assert events[0]["detail-type"] == "Capture Check"
+    for line in lines:
+        event = json.loads(line["message"])
+        sent = datetime.strptime(event["time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        assert line["timestamp"] == int(sent.timestamp()) * 1000
+
+
+@pytest.mark.auth_contract
+def test_rule_to_log_group_target_needs_a_resource_policy(auth_enabled):
+    """Captured on AWS: with no resource policy letting events.amazonaws.com write, the group receives nothing.
+    MiniStack checks the policy only under AUTH=true, as it does for SQS and SNS."""
+    eb, logs = _logs_target_account()
+    suffix = _uuid_mod.uuid4().hex[:8]
+    group, arn = _logs_target(eb, logs, suffix)
+
+    def put(n):
+        eb.put_events(Entries=[{"Source": "eb.logs.test", "DetailType": "Capture Check",
+                                "Detail": json.dumps({"run": suffix, "n": n})}])
+        return sorted(json.loads(e["message"])["detail"]["n"]
+                      for e in logs.filter_log_events(logGroupName=group)["events"])
+
+    assert put(1) == ([] if auth_enabled else [1])
+    _allow_events_to_write(logs, f"eb-logs-{suffix}", arn)
+    assert put(2) == ([2] if auth_enabled else [1, 2])
+
+
+def test_eventbridge_put_events_refuses_entries_once_the_bus_key_is_disabled(monkeypatch):
+    """AWS capture: PutEvents keeps accepting entries for a while after DisableKey on the bus key, then
+    fails each one with KMSEncryptionException "<key arn> is disabled."."""
+    from ministack.core.responses import get_account_id
+    from ministack.services import eventbridge as _eb
+    from ministack.services import kms as _kms
+
+    arn = f"arn:aws:kms:us-east-1:{get_account_id()}:key/k"
+    monkeypatch.setitem(_eb._event_buses, "kms-bus", {"Name": "kms-bus", "KmsKeyIdentifier": arn})
+    monkeypatch.setattr(_kms, "held_key_state_error", lambda key: ("DisabledException", f"{key} is disabled."))
+    disabled_for = {"s": 60}
+    monkeypatch.setattr(_kms, "held_key_disabled_for", lambda key: disabled_for["s"])
+
+    assert _eb._bus_key_entry_error("kms-bus") is None
+    disabled_for["s"] = 120
+    assert _eb._bus_key_entry_error("kms-bus") == {
+        "ErrorCode": "KMSEncryptionException", "ErrorMessage": f"{arn} is disabled."}
+    disabled_for["s"] = None
+    assert _eb._bus_key_entry_error("kms-bus") is None
+
+
+@pytest.mark.parametrize("answers, retries, calls, dlq", [
+    ([(400, "no")], 2, 1, ("INVALID_PARAMETER", "ApiDestination returned HTTP status 400 with payload: no", None)),
+    ([(302, "moved")], 2, 1, ("SDK_CLIENT_ERROR", "ApiDestination returned HTTP status 302 with payload: moved", None)),
+    ([(401, "no")], 2, 1, ("SDK_CLIENT_ERROR", "Unable to invoke ApiDestination endpoint: The request failed because "
+                           "the credentials included for the connection are not authorized for the API destination.",
+                           None)),
+    ([(500, "no")], 0, 1, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                           {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "0"})),
+    ([(500, "no")] * 3, 2, 3, ("UNKNOWN", "ApiDestination returned HTTP status 500 with payload: no",
+                               {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "2"})),
+    ([TimeoutError()] * 2, 1, 2, ("UNKNOWN", "Unable to invoke ApiDestination endpoint: Timeout calling endpoint "
+                                  "for API Destination: socket closed.",
+                                  {"EXHAUSTED_RETRY_CONDITION": "MaximumRetryAttempts", "RETRY_ATTEMPTS": "1"})),
+    ([(503, "busy"), (503, "busy"), (200, "ok")], 5, 3, None),
+])
+def test_eventbridge_api_destination_retries_then_dead_letter_queue(monkeypatch, answers, retries, calls, dlq):
+    """AWS capture: retryable failures are retried within the RetryPolicy, then go to the target's DLQ with the
+    retry attributes; a 400 goes there at once."""
+    from ministack.services import eventbridge as _eb
+
+    pending, sent = list(answers), []
+
+    def send(request, auth_headers):
+        answer = pending.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(_eb, "_api_destination_send_sync", send)
+    monkeypatch.setattr(_eb, "_connection_auth_headers", lambda *a, **k: {})
+    monkeypatch.setattr(_eb, "_API_DEST_RETRY_BASE_SECONDS", 0)
+    monkeypatch.setattr(_eb, "_send_to_target_dlq", lambda target, event, rule, failure, retry=None:
+                        sent.append((failure.code, failure.message, retry)))
+    target = {"Arn": "arn", "RetryPolicy": {"MaximumRetryAttempts": retries}}
+    _eb._deliver_to_api_destination("d", {}, {"AuthorizationType": "API_KEY"}, None, target, {}, "{}")
+
+    assert len(answers) - len(pending) == calls
+    assert sent == ([dlq] if dlq else [])

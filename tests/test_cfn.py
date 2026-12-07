@@ -5706,7 +5706,7 @@ def test_cfn_lambda_image_package_type(cfn, lam):
 
 
 def test_cfn_lambda_permission_qualified_arn_uses_base_function_policy(cfn, lam):
-    """Qualified FunctionName refs should add permission to the base function policy."""
+    """A qualified FunctionName adds the permission to that alias's own policy."""
     suffix = _uuid_mod.uuid4().hex[:8]
     fn = f"cfn-perm-qualified-{suffix}"
     stack_name = f"cfn-lambda-perm-qualified-{suffix}"
@@ -5742,10 +5742,12 @@ def test_cfn_lambda_permission_qualified_arn_uses_base_function_policy(cfn, lam)
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE"
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
+        policy = json.loads(lam.get_policy(FunctionName=fn, Qualifier="live")["Policy"])
         statements = policy["Statement"]
         assert len(statements) == 1
         assert statements[0]["Resource"] == alias_arn
+        with pytest.raises(ClientError):
+            lam.get_policy(FunctionName=fn)
     finally:
         try:
             cfn.delete_stack(StackName=stack_name)
@@ -6310,8 +6312,7 @@ def test_cfn_lambda_provisioners_do_not_tail_resolve_wrong_service_arns(cfn, lam
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
-        assert policy["Statement"] == []
+        assert _lambda_policy_statements(lam, fn) == []
 
         versions = lam.list_versions_by_function(FunctionName=fn)["Versions"]
         assert [v["Version"] for v in versions] == ["$LATEST"]
@@ -6373,8 +6374,7 @@ def test_cfn_lambda_provisioners_reject_missing_bare_qualifier(cfn, lam):
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
 
-        policy = json.loads(lam.get_policy(FunctionName=fn)["Policy"])
-        assert policy["Statement"] == []
+        assert _lambda_policy_statements(lam, fn) == []
         assert lam.list_aliases(FunctionName=fn)["Aliases"] == []
         assert lam.list_event_source_mappings(FunctionName=fn)["EventSourceMappings"] == []
     finally:
@@ -7195,7 +7195,8 @@ def test_cfn_ecr_repository_takes_images_and_deletes_like_the_api(
         stack = _wait_stack(cfn, stack_name)
         if empty_on_delete is None:
             assert stack["StackStatus"] == "DELETE_FAILED"
-            assert f"The repository with name '{name}' is not empty" in \
+            assert (f"The repository with name '{name}' in registry with id '000000000000' "
+                    "cannot be deleted because it still contains images") in \
                 _stack_event_reasons(cfn, stack_name)
             assert len(ecr.describe_images(repositoryName=name)["imageDetails"]) == 1
             ecr.delete_repository(repositoryName=name, force=True)
@@ -7285,6 +7286,77 @@ def test_cfn_ecr_repository_encryption_change_under_custom_name_is_refused(cfn, 
         assert repo["encryptionConfiguration"]["encryptionType"] == "AES256"
     finally:
         _delete_cfn_test_stack(cfn, name)
+
+
+def _cfn_ptc_template(prefix, upstream_prefix=None):
+    props = {"EcrRepositoryPrefix": prefix, "UpstreamRegistryUrl": "public.ecr.aws", "UpstreamRegistry": "ecr-public"}
+    if upstream_prefix:
+        props["UpstreamRepositoryPrefix"] = upstream_prefix
+    return json.dumps({"Resources": {"Rule": {"Type": "AWS::ECR::PullThroughCacheRule", "Properties": props}},
+                       "Outputs": {"Rule": {"Value": {"Ref": "Rule"}}}})
+
+
+def test_cfn_ecr_pull_through_cache_rule_lifecycle(cfn, ecr):
+    prefix = f"cfnptc{_uuid_mod.uuid4().hex[:8]}"
+    stack_name = f"cfn-ptc-{prefix}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ptc_template(prefix))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", _stack_event_reasons(cfn, stack_name)
+        assert _output(stack, "Rule") == prefix
+        rule = ecr.describe_pull_through_cache_rules(ecrRepositoryPrefixes=[prefix])["pullThroughCacheRules"][0]
+        assert rule["upstreamRegistryUrl"] == "public.ecr.aws"
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_ptc_template(prefix, "docker"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_ROLLBACK_COMPLETE"
+        assert "custom-named resource requires replacing" in _stack_event_reasons(cfn, stack_name)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ecr.describe_pull_through_cache_rules(ecrRepositoryPrefixes=[prefix])
+    assert exc.value.response["Error"]["Code"] == "PullThroughCacheRuleNotFoundException"
+
+
+def test_cfn_ecr_pull_through_cache_rule_refused_input_fails_the_create(cfn):
+    stack_name = f"cfn-ptc-bad-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_ptc_template("Bad_Prefix"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] in ("ROLLBACK_COMPLETE", "CREATE_FAILED")
+        assert "ecrRepositoryPrefix" in _stack_event_reasons(cfn, stack_name)
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+@pytest.mark.serial
+def test_cfn_ecr_registry_policy_lifecycle(cfn, ecr, sts):
+    account = sts.get_caller_identity()["Account"]
+
+    def template(action):
+        return json.dumps({"Resources": {"Policy": {"Type": "AWS::ECR::RegistryPolicy", "Properties": {
+            "PolicyText": {"Version": "2012-10-17", "Statement": [{
+                "Sid": "Cross", "Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::210987654321:root"},
+                "Action": [action], "Resource": f"arn:aws:ecr:us-east-1:{account}:repository/*"}]}}}},
+            "Outputs": {"Id": {"Value": {"Fn::GetAtt": ["Policy", "RegistryId"]}}}})
+
+    stack_name = f"cfn-ecr-regpol-{_uuid_mod.uuid4().hex[:8]}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=template("ecr:CreateRepository"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", _stack_event_reasons(cfn, stack_name)
+        assert _output(stack, "Id") == account
+        assert "ecr:CreateRepository" in ecr.get_registry_policy()["policyText"]
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template("ecr:ReplicateImage"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", _stack_event_reasons(cfn, stack_name)
+        assert "ecr:ReplicateImage" in ecr.get_registry_policy()["policyText"]
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    with pytest.raises(ClientError) as exc:
+        ecr.get_registry_policy()
+    assert exc.value.response["Error"]["Code"] == "RegistryPolicyNotFoundException"
 
 
 def test_cfn_ec2_launch_template(cfn, ec2):
@@ -11907,6 +11979,86 @@ def test_cfn_stack_tags_reach_the_resources(cfn, sqs, ssm):
         _delete_cfn_test_stack(cfn, name)
 
 
+def test_cfn_bucket_tags_reach_get_bucket_tagging(cfn, s3):
+    """An AWS::S3::Bucket's Tags, the stack tags and the three
+    aws:cloudformation tags are the bucket's tag set; an update that drops a
+    template tag removes it from the bucket."""
+    name = f"cfn-bucket-tags-{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(tags):
+        return json.dumps({
+            "Resources": {"B": {"Type": "AWS::S3::Bucket", "Properties": {"Tags": tags}}},
+            "Outputs": {"Name": {"Value": {"Ref": "B"}}},
+        })
+
+    def bucket_tags(bucket):
+        return {t["Key"]: t["Value"] for t in s3.get_bucket_tagging(Bucket=bucket)["TagSet"]}
+
+    cfn.create_stack(
+        StackName=name,
+        TemplateBody=template([{"Key": "aws-cdk:auto-delete-objects", "Value": "true"},
+                               {"Key": "env", "Value": "dev"}]),
+        Tags=[{"Key": "owner", "Value": "team-a"}],
+    )
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        bucket = _output(stack, "Name")
+        assert bucket_tags(bucket) == {
+            "aws-cdk:auto-delete-objects": "true",
+            "env": "dev",
+            "owner": "team-a",
+            **_system_tags(stack, "B"),
+        }
+        cfn.update_stack(
+            StackName=name,
+            TemplateBody=template([{"Key": "aws-cdk:auto-delete-objects", "Value": "true"}]),
+            Tags=[{"Key": "owner", "Value": "team-a"}],
+        )
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert bucket_tags(bucket) == {
+            "aws-cdk:auto-delete-objects": "true",
+            "owner": "team-a",
+            **_system_tags(stack, "B"),
+        }
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+def test_cfn_table_stream_label_and_event_resource_properties(cfn, ddb):
+    """A stack's DynamoDB stream label has no trailing Z and ends its
+    LatestStreamArn; each event of the resource carries its properties with
+    every primitive a string, and the stack's own events carry none."""
+    name = f"cfn-event-props-{_uuid_mod.uuid4().hex[:8]}"
+    table = f"{name}-t"
+    props = {
+        "TableName": table,
+        "BillingMode": "PAY_PER_REQUEST",
+        "AttributeDefinitions": [{"AttributeName": "PK", "AttributeType": "S"}],
+        "KeySchema": [{"AttributeName": "PK", "KeyType": "HASH"}],
+        "DeletionProtectionEnabled": False,
+        "StreamSpecification": {"StreamViewType": "NEW_IMAGE"},
+    }
+    cfn.create_stack(StackName=name, TemplateBody=json.dumps(
+        {"Resources": {"T": {"Type": "AWS::DynamoDB::Table", "Properties": props}}}))
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        desc = ddb.describe_table(TableName=table)["Table"]
+        label = desc["LatestStreamLabel"]
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}", label), label
+        assert desc["LatestStreamArn"].endswith(f"/stream/{label}")
+        events = cfn.describe_stack_events(StackName=name)["StackEvents"]
+        table_events = [e for e in events if e["LogicalResourceId"] == "T"]
+        assert {e["ResourceStatus"] for e in table_events} == {"CREATE_IN_PROGRESS", "CREATE_COMPLETE"}
+        for e in table_events:
+            assert json.loads(e["ResourceProperties"]) == {**props, "DeletionProtectionEnabled": "false"}
+        assert all("ResourceProperties" not in e for e in events if e["LogicalResourceId"] == name)
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
 def test_cfn_stack_tags_reach_a_nested_stack(cfn, s3, sqs):
     """The parent's stack tags reach the resources of a nested stack; the
     aws:cloudformation tags carry the nested stack's own name and id."""
@@ -14358,8 +14510,8 @@ def test_cfn_cloudfront_keyvaluestore_create_update_delete(cfn, cloudfront):
 
     # Outputs carry the ARN + Id from the provisioner.
     outputs = {o["OutputKey"]: o["OutputValue"] for o in stack["Outputs"]}
-    assert outputs["KvsArn"].endswith(f":key-value-store/{kvs_name}")
     assert outputs["KvsId"]
+    assert outputs["KvsArn"].endswith(f":key-value-store/{outputs['KvsId']}")
 
     # Native describe sees the create-time Comment.
     desc = cloudfront.describe_key_value_store(Name=kvs_name)
@@ -19763,6 +19915,9 @@ def test_cfn_opensearch_domain_create_update_replace_and_idempotent_delete(
     assert status["OffPeakWindowOptions"]["Enabled"] is True
     assert status["SoftwareUpdateOptions"]["AutoSoftwareUpdateEnabled"] is True
     assert sentinel not in json.dumps(status, default=str)
+    created_change = status["ChangeProgressDetails"]["ChangeId"]
+    assert opensearch.describe_domain_change_progress(DomainName=domain_name)[
+        "ChangeProgressStatus"]["ChangeId"] == created_change
     tags = opensearch.list_tags(ARN=expected_arn)["TagList"]
     assert _template_tags({t["Key"]: t["Value"] for t in tags}) == {
         "Environment": "test", "Changing": "old"
@@ -19982,8 +20137,12 @@ def test_cfn_opensearch_invalid_create_redacts_secret_and_rolls_back(cfn, opense
     stack = _wait_stack(cfn, stack_name)
     assert stack["StackStatus"] == "ROLLBACK_COMPLETE"
     events = cfn.describe_stack_events(StackName=stack_name)["StackEvents"]
-    assert sentinel not in json.dumps(events, default=str)
+    # AWS shows a password written in the template in ResourceProperties, never in a reason (capture 2026-11-18).
+    assert all(sentinel not in e.get("ResourceStatusReason", "") for e in events)
     assert sentinel not in json.dumps(stack, default=str)
+    domain_events = [e for e in events if e["LogicalResourceId"] != stack_name]
+    assert {e["ResourceStatus"] for e in domain_events} >= {"CREATE_IN_PROGRESS", "CREATE_FAILED"}
+    assert all(sentinel in e["ResourceProperties"] for e in domain_events)
     with pytest.raises(ClientError) as exc:
         opensearch.describe_domain(DomainName=invalid_name)
     assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
@@ -25852,12 +26011,92 @@ def test_cfn_secret_rename_replaces_the_secret(cfn, sm):
         cfn.update_stack(StackName=stack_name, TemplateBody=template(f"cfn-secret-b-{uid}"))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
-        assert _output(stack, "SecretRef") == f"cfn-secret-b-{uid}"
+        assert _output(stack, "SecretRef") == sm.describe_secret(SecretId=f"cfn-secret-b-{uid}")["ARN"]
         assert sm.get_secret_value(SecretId=f"cfn-secret-b-{uid}")["SecretString"] == "same"
         with pytest.raises(ClientError):
             sm.describe_secret(SecretId=f"cfn-secret-a-{uid}")
     finally:
         _delete_cfn_test_stack(cfn, stack_name)
+
+
+def test_cfn_secret_ref_and_physical_id_are_the_secret_arn(cfn, sm):
+    """As observed on AWS: Ref of an AWS::SecretsManager::Secret, its PhysicalResourceId and
+    DescribeSecret.ARN are the same full ARN. A stack update keeps the secret and its ARN, and deleting
+    the stack deletes the secret."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name = f"cfn-secret-ref-{uid}", f"cfn-secret-ref-{uid}"
+
+    def template(description):
+        return json.dumps({
+            "Resources": {"Secret": {"Type": "AWS::SecretsManager::Secret", "Properties": {
+                "Name": name, "Description": description, "SecretString": "same"}}},
+            "Outputs": {
+                "SecretRef": {"Value": {"Ref": "Secret"}},
+                "SecretId": {"Value": {"Fn::GetAtt": ["Secret", "Id"]}},
+            },
+        })
+
+    cfn.create_stack(StackName=stack_name, TemplateBody=template("one"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        arn = sm.describe_secret(SecretId=name)["ARN"]
+        assert arn.startswith("arn:aws:secretsmanager:") and arn.rsplit(":", 1)[1].startswith(f"{name}-")
+        assert _output(stack, "SecretRef") == arn
+        assert _output(stack, "SecretId") == arn
+        resource = cfn.describe_stack_resources(StackName=stack_name)["StackResources"][0]
+        assert resource["PhysicalResourceId"] == arn
+        assert _detect(cfn, stack_name)["StackDriftStatus"] == "IN_SYNC"
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template("two"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert _output(stack, "SecretRef") == arn
+        described = sm.describe_secret(SecretId=name)
+        assert described["ARN"] == arn and described["Description"] == "two"
+        assert sm.get_secret_value(SecretId=name)["SecretString"] == "same"
+
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+        with pytest.raises(ClientError) as exc:
+            sm.describe_secret(SecretId=name)
+        assert exc.value.response["Error"]["Code"] == "ResourceNotFoundException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+
+
+@pytest.mark.auth_contract
+def test_cfn_policy_built_from_a_secret_ref_matches_the_secret(cfn, sm, auth_enabled, iam_user):
+    """A policy whose Resource is Ref of the secret names its ARN, so under AUTH=true it allows that secret
+    and no other."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name, name, other = f"cfn-secret-pol-{uid}", f"cfn-secret-pol-{uid}", f"cfn-secret-pol-other-{uid}"
+    user = iam_user()
+    sm.create_secret(Name=other, SecretString="other")
+    cfn.create_stack(StackName=stack_name, Capabilities=["CAPABILITY_IAM"], TemplateBody=json.dumps({
+        "Resources": {
+            "Secret": {"Type": "AWS::SecretsManager::Secret", "Properties": {"Name": name, "SecretString": "mine"}},
+            "Policy": {"Type": "AWS::IAM::ManagedPolicy", "Properties": {
+                "Users": [user.name],
+                "PolicyDocument": {"Version": "2012-10-17", "Statement": [{
+                    "Effect": "Allow", "Action": "secretsmanager:GetSecretValue",
+                    "Resource": {"Ref": "Secret"}}]}}},
+        },
+    }))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        client = user.client("secretsmanager")
+        if not auth_enabled:
+            assert client.get_secret_value(SecretId=name)["SecretString"] == "mine"
+            return
+        assert client.get_secret_value(SecretId=name)["SecretString"] == "mine"
+        with pytest.raises(ClientError) as exc:
+            client.get_secret_value(SecretId=other)
+        assert exc.value.response["Error"]["Code"] == "AccessDeniedException"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        sm.delete_secret(SecretId=other, ForceDeleteWithoutRecovery=True)
 
 
 def test_cfn_secret_generate_secret_string_change_publishes_a_new_version(cfn, sm):
@@ -27659,13 +27898,14 @@ def test_cfn_lambda_permission_qualified_arn_update_replaces_on_the_qualified_re
         cfn.create_stack(StackName=stack_name, TemplateBody=_cfn_permission_template(alias_arn))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
-        assert [s["Resource"] for s in _lambda_policy_statements(lam, fn_name)] == [alias_arn]
+        assert [s["Resource"] for s in _lambda_policy_statements(lam, f"{fn_name}:live")] == [alias_arn]
+        assert _lambda_policy_statements(lam, fn_name) == []
 
         cfn.update_stack(StackName=stack_name, TemplateBody=_cfn_permission_template(
             alias_arn, Principal="events.amazonaws.com"))
         stack = _wait_stack(cfn, stack_name)
         assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
-        statements = _lambda_policy_statements(lam, fn_name)
+        statements = _lambda_policy_statements(lam, f"{fn_name}:live")
         assert len(statements) == 1
         assert statements[0]["Sid"].startswith(f"{stack_name}-Perm-")
         assert statements[0]["Resource"] == alias_arn
@@ -39691,3 +39931,249 @@ def test_cfn_ecs_task_definition_reaches_the_ecs_api_shape(cfn):
         assert td["ephemeralStorage"] == {"sizeInGiB": 30}
     finally:
         _delete_cfn_test_stack(cfn, stack)
+
+
+def test_cfn_ecr_repository_creation_template_lifecycle(cfn, ecr):
+    prefix = f"cfnrct{_uuid_mod.uuid4().hex[:8]}"
+
+    def template(mutability):
+        return json.dumps({"Resources": {"Tpl": {"Type": "AWS::ECR::RepositoryCreationTemplate", "Properties": {
+            "Prefix": prefix, "AppliedFor": ["PULL_THROUGH_CACHE"], "ImageTagMutability": mutability,
+            "EncryptionConfiguration": {"EncryptionType": "AES256"},
+            "ResourceTags": [{"Key": "team", "Value": "a"}]}}},
+            "Outputs": {"Ref": {"Value": {"Ref": "Tpl"}}, "Created": {"Value": {"Fn::GetAtt": ["Tpl", "CreatedAt"]}}}})
+
+    stack_name = f"cfn-rct-{prefix}"
+    cfn.create_stack(StackName=stack_name, TemplateBody=template("IMMUTABLE"))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", _stack_event_reasons(cfn, stack_name)
+        assert _output(stack, "Ref") == prefix
+        assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z", _output(stack, "Created"))
+        tpl = ecr.describe_repository_creation_templates(prefixes=[prefix])["repositoryCreationTemplates"][0]
+        assert (tpl["imageTagMutability"], tpl["resourceTags"]) == ("IMMUTABLE", [{"Key": "team", "Value": "a"}])
+
+        cfn.update_stack(StackName=stack_name, TemplateBody=template("MUTABLE"))
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", _stack_event_reasons(cfn, stack_name)
+        tpl = ecr.describe_repository_creation_templates(prefixes=[prefix])["repositoryCreationTemplates"][0]
+        assert tpl["imageTagMutability"] == "MUTABLE"
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+    assert ecr.describe_repository_creation_templates(prefixes=[prefix])["repositoryCreationTemplates"] == []
+
+
+def test_cfn_event_properties_mask_a_no_echo_parameter_and_rollback_deletes_carry_them(cfn):
+    """A NoEcho parameter's value is **** in ResourceProperties, and the rollback deletes of a failed create
+    carry the properties too (AWS capture 2026-11-18)."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    name, secret = f"cfn-noecho-{suffix}", f"Secret-{suffix}"
+    template = {
+        "Parameters": {"Pw": {"Type": "String", "NoEcho": True}},
+        "Resources": {
+            "Q": {"Type": "AWS::SQS::Queue", "Properties": {"Tags": [{"Key": "pw", "Value": {"Ref": "Pw"}}]}},
+            "Bad": {"Type": "AWS::OpenSearchService::Domain", "DependsOn": "Q",
+                    "Properties": {"DomainName": f"INVALID-{suffix}"}},
+        },
+    }
+    cfn.create_stack(StackName=name, TemplateBody=json.dumps(template),
+                     Parameters=[{"ParameterKey": "Pw", "ParameterValue": secret}])
+    try:
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "ROLLBACK_COMPLETE", stack.get("StackStatusReason")
+        events = cfn.describe_stack_events(StackName=name)["StackEvents"]
+        assert secret not in json.dumps(events, default=str)
+        q = {e["ResourceStatus"]: e for e in events if e["LogicalResourceId"] == "Q"}
+        assert {"CREATE_IN_PROGRESS", "CREATE_COMPLETE", "DELETE_IN_PROGRESS", "DELETE_COMPLETE"} <= set(q)
+        for e in q.values():
+            assert json.loads(e["ResourceProperties"]) == {"Tags": [{"Key": "pw", "Value": "****"}]}
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+
+
+def test_cfn_secretsmanager_rotation_schedule_lifecycle(cfn, sm, lam):
+    """AWS::SecretsManager::RotationSchedule: create rotates now, an update with RotateImmediatelyOnUpdate false only
+    tests, a SecretId change replaces the schedule and cancels the old one, removal cancels it (AWS capture
+    2026-11-26, eu-north-1)."""
+    from test_secretsmanager import _rotator_function
+
+    fn, arn = _rotator_function(lam)
+    tag = f"cfn-rot-{_uuid_mod.uuid4().hex[:8]}"
+    stack = f"{tag}-stack"
+
+    def template(schedule=None):
+        res = {"One": {"Type": "AWS::SecretsManager::Secret", "Properties": {"Name": f"{tag}-one", "SecretString": "1"}},
+               "Two": {"Type": "AWS::SecretsManager::Secret", "Properties": {"Name": f"{tag}-two", "SecretString": "2"}}}
+        if schedule is None:
+            return json.dumps({"Resources": res})
+        res["Rot"] = {"Type": "AWS::SecretsManager::RotationSchedule", "Properties": schedule}
+        return json.dumps({"Resources": res, "Outputs": {"RotRef": {"Value": {"Ref": "Rot"}}}})
+
+    def rotated(secret, since=None):
+        for _ in range(60):
+            last = sm.describe_secret(SecretId=secret).get("LastRotatedDate")
+            if last and last != since:
+                return last, sm.get_secret_value(SecretId=secret)["VersionId"]
+            time.sleep(0.5)
+        raise AssertionError(f"{secret} was not rotated")
+
+    try:
+        cfn.create_stack(StackName=stack, TemplateBody=template(
+            {"SecretId": {"Ref": "One"}, "RotationLambdaARN": arn, "RotationRules": {"AutomaticallyAfterDays": 30}}))
+        st = _wait_stack(cfn, stack)
+        assert st["StackStatus"] == "CREATE_COMPLETE"
+        one = sm.describe_secret(SecretId=f"{tag}-one")
+        assert st["Outputs"][0]["OutputValue"] == one["ARN"]
+        assert cfn.describe_stack_resource(StackName=stack, LogicalResourceId="Rot")[
+            "StackResourceDetail"]["PhysicalResourceId"] == one["ARN"]
+        assert one["RotationEnabled"] is True and one["RotationRules"] == {"AutomaticallyAfterDays": 30}
+        last, one0 = rotated(f"{tag}-one")
+
+        cfn.update_stack(StackName=stack, TemplateBody=template(
+            {"SecretId": {"Ref": "One"}, "RotationLambdaARN": arn, "RotateImmediatelyOnUpdate": False,
+             "RotationRules": {"AutomaticallyAfterDays": 10}}))
+        assert _wait_stack(cfn, stack)["StackStatus"] == "UPDATE_COMPLETE"
+        time.sleep(2)
+        one = sm.describe_secret(SecretId=f"{tag}-one")
+        assert sm.get_secret_value(SecretId=f"{tag}-one")["VersionId"] == one0 and one["LastRotatedDate"] == last
+        assert one["RotationRules"] == {"AutomaticallyAfterDays": 10}
+
+        cfn.update_stack(StackName=stack, TemplateBody=template(
+            {"SecretId": {"Ref": "Two"}, "RotationLambdaARN": arn, "RotationRules": {"AutomaticallyAfterDays": 20}}))
+        st = _wait_stack(cfn, stack)
+        assert st["StackStatus"] == "UPDATE_COMPLETE"
+        two = sm.describe_secret(SecretId=f"{tag}-two")
+        assert st["Outputs"][0]["OutputValue"] == two["ARN"]
+        reasons = [e.get("ResourceStatusReason") for e in cfn.describe_stack_events(StackName=stack)["StackEvents"]
+                   if e["LogicalResourceId"] == "Rot"]
+        assert "Requested update requires the creation of a new physical resource; hence creating one." in reasons
+        rotated(f"{tag}-two")
+        one = sm.describe_secret(SecretId=f"{tag}-one")
+        assert one["RotationEnabled"] is False and "NextRotationDate" not in one
+        assert one["RotationRules"] == {"AutomaticallyAfterDays": 10}
+
+        cfn.update_stack(StackName=stack, TemplateBody=template())
+        assert _wait_stack(cfn, stack)["StackStatus"] == "UPDATE_COMPLETE"
+        two = sm.describe_secret(SecretId=f"{tag}-two")
+        assert two["RotationEnabled"] is False and two["RotationRules"] == {"AutomaticallyAfterDays": 20}
+    finally:
+        try:
+            cfn.delete_stack(StackName=stack)
+            _wait_stack(cfn, stack)
+        except ClientError:
+            pass
+        lam.delete_function(FunctionName=fn)
+
+
+def test_cfn_nested_stacks_report_parent_and_root_ids(cfn, s3):
+    """DescribeStacks gives every nested stack ParentId (its direct parent) and RootId (the top-level
+    stack) at any depth; the top-level stack has neither."""
+    suffix = _uuid_mod.uuid4().hex[:8]
+    bucket = f"cfn-ancestry-{suffix}"
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def nested(url):
+        return {"AWSTemplateFormatVersion": "2010-09-09",
+                "Resources": {"Child": {"Type": "AWS::CloudFormation::Stack",
+                                        "Properties": {"TemplateURL": f"{endpoint}/{bucket}/{url}"}}}}
+
+    templates = {
+        "b.json": {"AWSTemplateFormatVersion": "2010-09-09", "Resources": {}},
+        "a.json": nested("b.json"),
+    }
+    root_name = f"cfn-ancestry-root-{suffix}"
+    s3.create_bucket(Bucket=bucket)
+    try:
+        for key, body in templates.items():
+            s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(body).encode())
+        cfn.create_stack(StackName=root_name, TemplateBody=json.dumps(nested("a.json")))
+        root = _wait_stack(cfn, root_name)
+        assert root["StackStatus"] == "CREATE_COMPLETE", root.get("StackStatusReason")
+
+        def child_of(stack_id):
+            resource = cfn.describe_stack_resources(StackName=stack_id)["StackResources"][0]
+            return cfn.describe_stacks(StackName=resource["PhysicalResourceId"])["Stacks"][0]
+
+        a = child_of(root["StackId"])
+        b = child_of(a["StackId"])
+        assert "ParentId" not in root and "RootId" not in root
+        assert (a["ParentId"], a["RootId"]) == (root["StackId"], root["StackId"])
+        assert (b["ParentId"], b["RootId"]) == (a["StackId"], root["StackId"])
+    finally:
+        cfn.delete_stack(StackName=root_name)
+        for key in templates:
+            s3.delete_object(Bucket=bucket, Key=key)
+        s3.delete_bucket(Bucket=bucket)
+
+
+def test_cfn_elbv2_network_load_balancer_has_its_interfaces(cfn, elbv2, ec2):
+    """A network load balancer from a stack gets a net/ ARN and one interface per subnet, removed with it."""
+    uid = _uuid_mod.uuid4().hex[:8]
+    stack_name = f"cfn-nlb-eni-{uid}"
+    vpc = ec2.create_vpc(CidrBlock="10.78.0.0/16")["Vpc"]["VpcId"]
+    subnets = [ec2.create_subnet(VpcId=vpc, CidrBlock=f"10.78.{i}.0/24")["Subnet"]["SubnetId"] for i in range(2)]
+    cfn.create_stack(StackName=stack_name, TemplateBody=json.dumps({
+        "Resources": {"Nlb": {"Type": "AWS::ElasticLoadBalancingV2::LoadBalancer", "Properties": {
+            "Name": f"nlb-{uid}", "Type": "network", "Scheme": "internal", "Subnets": subnets}}},
+        "Outputs": {"Arn": {"Value": {"Ref": "Nlb"}},
+                    "FullName": {"Value": {"Fn::GetAtt": ["Nlb", "LoadBalancerFullName"]}}},
+    }))
+    try:
+        stack = _wait_stack(cfn, stack_name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        full_name = _output(stack, "FullName")
+        assert full_name.startswith(f"net/nlb-{uid}/")
+        assert _output(stack, "Arn").endswith(f":loadbalancer/{full_name}")
+        by_description = {"Name": "description", "Values": [f"ELB {full_name}"]}
+        enis = ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"]
+        assert sorted(e["SubnetId"] for e in enis) == sorted(subnets)
+        assert {e["InterfaceType"] for e in enis} == {"network_load_balancer"}
+
+        cfn.delete_stack(StackName=stack_name)
+        _wait_stack(cfn, stack_name)
+        assert ec2.describe_network_interfaces(Filters=[by_description])["NetworkInterfaces"] == []
+    finally:
+        _delete_cfn_test_stack(cfn, stack_name)
+        for subnet in subnets:
+            ec2.delete_subnet(SubnetId=subnet)
+        ec2.delete_vpc(VpcId=vpc)
+
+
+def test_cfn_nested_stack_update_keeps_an_unchanged_resources_attributes(cfn, s3, ssm):
+    """A nested stack update keeps the attributes of a resource it does not change, so GetAtt on it still resolves."""
+    name = f"cfn-nested-attrs-{_uuid_mod.uuid4().hex[:8]}"
+    endpoint = os.environ.get("MINISTACK_ENDPOINT", "http://localhost:4566")
+
+    def child(description):
+        return json.dumps({"Resources": {
+            "Role": {"Type": "AWS::IAM::Role", "Properties": {"AssumeRolePolicyDocument": {
+                "Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "sts:AssumeRole",
+                                                        "Principal": {"Service": "lambda.amazonaws.com"}}]}}},
+            "Param": {"Type": "AWS::SSM::Parameter", "Properties": {
+                "Type": "String", "Description": description, "Value": {"Fn::GetAtt": ["Role", "Arn"]}}}},
+            "Outputs": {"Param": {"Value": {"Ref": "Param"}}}})
+
+    def parent(key):
+        return json.dumps({"Resources": {"Child": {"Type": "AWS::CloudFormation::Stack",
+                                                   "Properties": {"TemplateURL": f"{endpoint}/{name}/{key}"}}},
+                           "Outputs": {"Param": {"Value": {"Fn::GetAtt": ["Child", "Outputs.Param"]}}}})
+
+    s3.create_bucket(Bucket=name)
+    s3.put_object(Bucket=name, Key="v1.json", Body=child("v1"))
+    s3.put_object(Bucket=name, Key="v2.json", Body=child("v2"))
+    try:
+        cfn.create_stack(StackName=name, TemplateBody=parent("v1.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "CREATE_COMPLETE", stack.get("StackStatusReason")
+        value = ssm.get_parameter(Name=_output(stack, "Param"))["Parameter"]["Value"]
+        assert value.startswith("arn:aws:iam::")
+
+        cfn.update_stack(StackName=name, TemplateBody=parent("v2.json"), Capabilities=["CAPABILITY_IAM"])
+        stack = _wait_stack(cfn, name)
+        assert stack["StackStatus"] == "UPDATE_COMPLETE", stack.get("StackStatusReason")
+        assert ssm.get_parameter(Name=_output(stack, "Param"))["Parameter"]["Value"] == value
+    finally:
+        _delete_cfn_test_stack(cfn, name)
+        for key in ("v1.json", "v2.json"):
+            s3.delete_object(Bucket=name, Key=key)
+        s3.delete_bucket(Bucket=name)

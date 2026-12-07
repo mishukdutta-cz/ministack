@@ -225,6 +225,12 @@ def _collect_elasticache():
         yield arn, _normalise_list(tags)
 
 
+def _collect_secretsmanager():
+    import ministack.services.secretsmanager as svc
+    for secret in svc._secrets.values():
+        yield secret.get("ARN", ""), _normalise_list(secret.get("Tags"))
+
+
 # ResourceTypeFilter prefix -> collector
 _COLLECTORS = {
     # Phase 1
@@ -247,6 +253,7 @@ _COLLECTORS = {
     "elasticfilesystem": _collect_efs,
     "backup":            _collect_backup,
     "elasticache":       _collect_elasticache,
+    "secretsmanager":    _collect_secretsmanager,
 }
 
 
@@ -261,12 +268,6 @@ def _collect_ssm():
     import ministack.services.ssm as svc
     for arn, tags in svc._tags.items():
         yield arn, _normalise_flat(tags)
-
-
-def _collect_secretsmanager():
-    import ministack.services.secretsmanager as svc
-    for secret in svc._secrets.values():
-        yield secret.get("ARN", ""), _normalise_list(secret.get("Tags"))
 
 
 def _collect_iot():
@@ -516,7 +517,7 @@ def _cloudfront_resource_exists(spec: Arn, arn: str) -> bool:
     if spec.resource.startswith("function/"):
         return _resource_tail(spec, arn, "function/") in svc._functions
     if spec.resource.startswith("key-value-store/"):
-        return _resource_tail(spec, arn, "key-value-store/") in svc._kvstores
+        return svc._kvs_by_arn(arn) is not None
     return arn in svc._tags
 
 
